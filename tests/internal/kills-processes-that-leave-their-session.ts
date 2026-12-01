@@ -3,7 +3,6 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Schedule } from "effect";
 
-import { TASK_STATE_DIRECTORY_NAME } from "../../src/shared/names-from-package-json.ts";
 import { exists, read } from "../shared/access-files.ts";
 import { failTestCleanup } from "../shared/fail-test-cleanup.ts";
 import { findKilledProcesses } from "../shared/find-killed-processes.ts";
@@ -355,7 +354,7 @@ export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "echo $SSHK
       expect(ran.exitCode).toBe(1);
       const markers = (yield* read(`${project.directory}/marker`)).trim().split(" ");
       expect(markers.every((marker) => marker !== "")).toBe(true);
-      const stateDirectory = `${project.home}/${TASK_STATE_DIRECTORY_NAME}`;
+      const stateDirectory = `${project.home}/.sshkeda-task`;
       const stateFiles = yield* Effect.filter(
         (yield* fileSystem.readDirectory(stateDirectory, { recursive: true })).map(
           (entry) => `${stateDirectory}/${entry}`,

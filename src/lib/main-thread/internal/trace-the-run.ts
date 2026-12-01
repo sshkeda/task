@@ -18,17 +18,12 @@ import {
 
 import { formatFailureLines } from "../../../shared/format-error-lines.ts";
 import { TASK_TRACE_LABEL_PREFIX } from "../../../shared/names-from-package-json.ts";
-import {
-  awaitLineWritten,
-  printLine,
-  queueLineToAwaitItsWrite,
-} from "../../../shared/print-to-standard-error.ts";
+import { awaitLineWritten, printLine } from "../../../shared/print-to-standard-error.ts";
 import { endTaskSpan, startTaskSpan } from "../../../shared/task-spans.ts";
 import { RunRootTaskConfig } from "../shared/provide-run-root-task-config.ts";
 import { StopState } from "../shared/provide-stop-state.ts";
 import { TaskOutputFiles, makeTaskOutputFiles } from "../shared/write-task-output-files.ts";
 import { TraceFile, makeTraceFile } from "../shared/write-trace-file.ts";
-import { formatRunLine, RunDirectory } from "./provide-run-directory.ts";
 
 const RUN_DIRECTORY_RETENTION = "14 days";
 
@@ -125,25 +120,15 @@ export const TraceFileLive = Layer.effect(
       createdBelow: runRootTaskConfig.stateDirectoryPath,
     });
     yield* Ref.set(made, traceFile);
-    const runDirectory = yield* RunDirectory;
     const shutdown = yield* StopState;
     const isComplete = (yield* traceFile.whyIncomplete) === null;
-    const runLineWritten = yield* shutdown
-      .holdStopAnnouncementsDuring(
-        Effect.gen(function* () {
-          if (yield* shutdown.isStopping) {
-            return null;
-          }
-          yield* Ref.set(runDirectory, {
-            path: runDirectoryPath,
-            runStartedAtMilliseconds: runRootTaskConfig.runStartedAtMilliseconds,
-          });
-          return isComplete
-            ? yield* queueLineToAwaitItsWrite(formatRunLine(runDirectoryPath))
-            : null;
-        }),
-      )
-      .pipe(Effect.uninterruptible);
+    const runLineWritten = yield* shutdown.announceRunDirectory(
+      {
+        path: runDirectoryPath,
+        runStartedAtMilliseconds: runRootTaskConfig.runStartedAtMilliseconds,
+      },
+      isComplete,
+    );
     if (runLineWritten !== null) {
       yield* awaitLineWritten(runLineWritten);
       yield* Ref.set(

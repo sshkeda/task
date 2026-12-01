@@ -1,6 +1,6 @@
 {
   "name": "@sshkeda/task",
-  "version": "3.1.0",
+  "version": "4.0.0",
   "homepage": "https://github.com/sshkeda/task#readme",
   "bugs": {
     "url": "https://github.com/sshkeda/task/issues"
@@ -11,6 +11,7 @@
     "url": "git+https://github.com/sshkeda/task.git"
   },
   "files": [
+    "docs",
     "src"
   ],
   "type": "module",
@@ -27,10 +28,10 @@
   },
   "devDependencies": {
     "@effect/tsgo": "0.67.4",
-    "@sshkeda/check": "4.4.0",
+    "@sshkeda/check": "4.5.2",
     "@sshkeda/task": "file:.",
     "@types/bun": "1.4.3",
-    "effect": "4.1.0",
+    "effect": "4.1.5",
     "typescript": "7.0.2"
   },
   "peerDependencies": {

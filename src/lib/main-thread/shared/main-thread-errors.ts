@@ -1,5 +1,6 @@
 import { Array as Arrays, Duration, Schema } from "effect";
 
+import { describeTaskMadeInTwoFiles } from "../../../shared/describe-task-made-in-two-files.ts";
 import { TASK_ERROR_FIELDS, UNATTRIBUTED_FAILURE_FIELDS } from "../../../shared/error-fields.ts";
 import { joinMessages } from "../../../shared/join-messages.ts";
 import { nameTask } from "../../../shared/label-lines.ts";
@@ -83,6 +84,20 @@ export class TaskMadeMoreThanOnce extends Schema.TaggedError<TaskMadeMoreThanOnc
   }
 }
 
+export class TaskMadeInTwoFiles extends Schema.TaggedError<TaskMadeInTwoFiles>()(
+  "TaskMadeInTwoFiles",
+  {
+    ...TASK_ERROR_FIELDS,
+    taskName: Schema.String,
+    location: Schema.UndefinedOr(Schema.String),
+    definitionFiles: Schema.Tuple([Schema.String, Schema.String]),
+  },
+) {
+  public override get message() {
+    return describeTaskMadeInTwoFiles(this.taskName, this.definitionFiles);
+  }
+}
+
 export class TaskMadeAtUnknownLocation extends Schema.TaggedError<TaskMadeAtUnknownLocation>()(
   "TaskMadeAtUnknownLocation",
   { ...TASK_ERROR_FIELDS, nameText: Schema.String },
@@ -110,16 +125,16 @@ export class TaskCleanupInvalid extends Schema.TaggedError<TaskCleanupInvalid>()
   }
 }
 
-export class TaskIsolatedInvalid extends Schema.TaggedError<TaskIsolatedInvalid>()(
-  "TaskIsolatedInvalid",
+export class TaskWorkerInvalid extends Schema.TaggedError<TaskWorkerInvalid>()(
+  "TaskWorkerInvalid",
   {
     ...TASK_ERROR_FIELDS,
     taskName: Schema.String,
-    isolated: Schema.String,
+    worker: Schema.String,
   },
 ) {
   public override get message() {
-    return `sets isolated to ${this.isolated}, which is not true or false`;
+    return `sets worker to ${this.worker}, which must be "isolated" or "parent"`;
   }
 }
 
@@ -162,9 +177,10 @@ export const TaskDefinitionViolation = Schema.Union([
   TaskNameBlank,
   TaskMadeAtUnknownLocation,
   TaskMadeMoreThanOnce,
+  TaskMadeInTwoFiles,
   TaskTimeoutInvalid,
   TaskCleanupInvalid,
-  TaskIsolatedInvalid,
+  TaskWorkerInvalid,
   TaskIsolatedInBody,
   TaskOptionsUnknown,
   RootTaskNotMadeWhileLoading,
@@ -284,6 +300,15 @@ export class WorkerTerminatedForAnotherTask extends Schema.TaggedError<WorkerTer
 ) {
   public override get message() {
     return `its worker was terminated because ${nameTask(this.terminatingTaskName)} ran past its cleanup limit on it`;
+  }
+}
+
+export class TaskWorkerUnavailable extends Schema.TaggedError<TaskWorkerUnavailable>()(
+  "TaskWorkerUnavailable",
+  { ...TASK_ERROR_FIELDS, taskName: Schema.String, workerId: Schema.Int },
+) {
+  public override get message() {
+    return `cannot start because its required worker ${this.workerId} is no longer available`;
   }
 }
 

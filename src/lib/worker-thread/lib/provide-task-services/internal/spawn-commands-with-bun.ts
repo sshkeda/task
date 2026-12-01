@@ -217,6 +217,7 @@ export const spawnWithBun = Effect.fn(function* (
   runDirectoryPath: string,
   cleanupDuration: Duration.Duration,
   leaderExitHandlers: {
+    readonly onNativeExit: Effect.Effect<void>;
     readonly onLeaderExited: (
       processId: number,
       membersAtLeaderExit: readonly (typeof ProcessIdentity.Type)[],
@@ -306,8 +307,8 @@ export const spawnWithBun = Effect.fn(function* (
     stderr: Deferred.makeUnsafe<number>(),
   };
   const outputMayEndWhenIdle = Deferred.makeUnsafe<void>();
-  const outputMayBeHeldOutsideGroup = Deferred.makeUnsafe<void>();
-  const outputHeldOutsideGroupReported = Deferred.makeUnsafe<void>();
+  const outputCutOffReported = Deferred.makeUnsafe<void>();
+  const leaderExitScanFoundNoMembers = Deferred.makeUnsafe<void>();
   const exitedDeferred = Deferred.makeUnsafe<
     ReturnType<typeof describeExit>,
     PlatformError.PlatformError
@@ -426,20 +427,13 @@ export const spawnWithBun = Effect.fn(function* (
   const endOutputOnceIdle = Deferred.done(outputMayEndWhenIdle, Exit.void).pipe(Effect.asVoid);
 
   const outputStillOpen = `${programName} exited, but its output was still open ${Duration.format(OUTPUT_FLUSH_AFTER_LEADER_EXIT)} later`;
-  const describeOutputHeldByAnotherProcess = () =>
-    `${outputStillOpen}, and no process it left in its process group is still running, so another process holds it; ${TASK_PACKAGE.name} waits up to ${Duration.format(readLimitAfterLeaderExit())} for it to close`;
-
-  const endOutputHeldOutsideGroupOnceIdle = Deferred.done(
-    outputMayBeHeldOutsideGroup,
-    Exit.void,
-  ).pipe(Effect.andThen(endOutputOnceIdle));
-
-  const reportOutputHeldOutsideGroupOnce = Deferred.isDone(outputMayBeHeldOutsideGroup).pipe(
-    Effect.flatMap((mayBeHeld) =>
-      mayBeHeld ? Deferred.done(outputHeldOutsideGroupReported, Exit.void) : Effect.succeed(false),
-    ),
+  const reportOutputCutOffOnce = Deferred.done(outputCutOffReported, Exit.void).pipe(
     Effect.flatMap((isFirstReport) =>
-      isFirstReport ? reportWarning(describeOutputHeldByAnotherProcess()) : Effect.void,
+      isFirstReport
+        ? reportWarning(
+            `${programName} exited${Deferred.isDoneUnsafe(leaderExitScanFoundNoMembers) ? " and left no process running in its process group" : ""}, but another process held its output open for ${Duration.format(readLimitAfterLeaderExit())}, so ${TASK_PACKAGE.name} stopped reading it`,
+          )
+        : Effect.void,
     ),
   );
 
@@ -459,11 +453,11 @@ export const spawnWithBun = Effect.fn(function* (
       workerState.provideRuntimeServices,
       Effect.mapError(listingFailureToPlatformError("kill")),
       Effect.flatMap((members) =>
-        reportWarning(
-          Arrays.isArrayNonEmpty(members)
-            ? `${outputStillOpen}, so ${TASK_PACKAGE.name} sent ${signal} to the processes it left in its process group: ${members.map((member) => `${member.processId} (${member.command})`).join(", ")}`
-            : describeOutputHeldByAnotherProcess(),
-        ),
+        Arrays.isArrayNonEmpty(members)
+          ? reportWarning(
+              `${outputStillOpen}, so ${TASK_PACKAGE.name} sent ${signal} to the processes it left in its process group: ${members.map((member) => `${member.processId} (${member.command})`).join(", ")}`,
+            )
+          : Effect.void,
       ),
     );
 
@@ -554,6 +548,11 @@ export const spawnWithBun = Effect.fn(function* (
             try: () => subprocess.exited,
             catch: (cause) => toPlatformError({ method: "exited", command: programName, cause }),
           }).pipe(
+            Effect.tap(() =>
+              workerState.forkInWorkerScope(leaderExitHandlers.onNativeExit, {
+                startImmediately: true,
+              }),
+            ),
             Effect.andThen(() =>
               readMembersAtLeaderExit(null, subprocess.pid).pipe(
                 workerState.provideRuntimeServices,
@@ -565,7 +564,9 @@ export const spawnWithBun = Effect.fn(function* (
             ),
             Effect.tap((membersAtLeaderExit) =>
               membersAtLeaderExit.length === 0
-                ? endOutputHeldOutsideGroupOnceIdle
+                ? Deferred.done(leaderExitScanFoundNoMembers, Exit.void).pipe(
+                    Effect.andThen(endOutputOnceIdle),
+                  )
                 : endMembersLeftByLeader(subprocess, membersAtLeaderExit),
             ),
             Effect.flatMap((membersAtLeaderExit) =>
@@ -633,30 +634,15 @@ export const spawnWithBun = Effect.fn(function* (
                   const mustEndAtMilliseconds = yield* Deferred.await(
                     outputMustEndAtMilliseconds[name],
                   );
-                  const readSoon = yield* Fiber.join(reading).pipe(
-                    Effect.timeoutOption(
-                      Duration.millis(
-                        Math.max(
-                          Math.min(
-                            OUTPUT_FLUSH_AFTER_LEADER_EXIT_MILLISECONDS,
-                            mustEndAtMilliseconds - nowMilliseconds,
-                          ),
-                          0,
-                        ),
-                      ),
-                    ),
-                  );
-                  if (Option.isSome(readSoon)) {
-                    return readSoon.value;
-                  }
-                  yield* reportOutputHeldOutsideGroupOnce;
-                  const millisecondsLeft = mustEndAtMilliseconds - (yield* Clock.currentTimeMillis);
                   const read = yield* Fiber.join(reading).pipe(
-                    Effect.timeoutOption(Duration.millis(Math.max(millisecondsLeft, 0))),
+                    Effect.timeoutOption(
+                      Duration.millis(Math.max(mustEndAtMilliseconds - nowMilliseconds, 0)),
+                    ),
                   );
                   if (Option.isSome(read)) {
                     return read.value;
                   }
+                  yield* reportOutputCutOffOnce;
                   yield* Fiber.interrupt(reading);
                   return yield* Cause.done();
                 }),

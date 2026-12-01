@@ -27,10 +27,9 @@ import {
   filePathOfLocation,
   setProjectDirectoryPath,
 } from "../../../shared/find-user-locations-in-stack-traces.ts";
-import { joinOutput, OutputToJoin } from "../../../shared/label-output.ts";
+import { joinOutput } from "../../../shared/label-output.ts";
 import { isInsideTaskWorkerThread } from "../../../shared/mark-task-worker-thread-contexts.ts";
 import {
-  LINE_ORIGINS,
   printCauseNow,
   printFailureNow,
   recordStandardErrorWrite,
@@ -45,11 +44,9 @@ import {
   bunEvaluationFlag,
   bunWatchModeFlag,
   commandLineArguments,
-  readLogLevelName,
   takeRunArgument,
   workingDirectoryPath,
 } from "../../../shared/read-environment-config.ts";
-import type { LOG_LEVEL_NAMES } from "../../../shared/read-environment-config.ts";
 import {
   findDefinitionNotGiven,
   isListMadeByThisCopy,
@@ -130,7 +127,6 @@ const recordWriteFailure = (failure: PlatformError, isTerminal: boolean) =>
 const writeLines = (
   stdio: Stdio.Stdio,
   lines: Queue.Queue<ReturnType<typeof makeStandardErrorLine>, Cause.Done>,
-  shownOrigins: readonly (typeof LINE_ORIGINS)[number][],
   isTerminal: boolean,
 ) =>
   Stream.fromQueue(lines).pipe(
@@ -141,15 +137,18 @@ const writeLines = (
         if (isRunningLineInsideAnOpenLine) {
           return [openSource, [{ text: "", isLineOpen: true, onWritten: line.onWritten }]] as const;
         }
-        if (!shownOrigins.includes(line.origin)) {
-          const hiddenLineEndsAnOpenLine =
-            openSource !== null && OutputToJoin.guards.Line(line.output);
-          return hiddenLineEndsAnOpenLine
-            ? ([null, [{ text: "\n", isLineOpen: false, onWritten: line.onWritten }]] as const)
-            : ([
-                openSource,
-                [{ text: "", isLineOpen: openSource !== null, onWritten: line.onWritten }],
-              ] as const);
+        if (line.origin === "progress") {
+          const hiddenLineEndsAnOpenLine = openSource !== null;
+          return [
+            null,
+            [
+              {
+                text: hiddenLineEndsAnOpenLine ? "\n" : "",
+                isLineOpen: false,
+                onWritten: line.onWritten,
+              },
+            ],
+          ] as const;
         }
         const [nextOpenSource, texts] = joinOutput(openSource, line.output);
         return [
@@ -202,19 +201,16 @@ const exitCodeAfterWriting = <Ended extends NodeJS.Signals | number>(ended: Ende
 
 const printLinesDuring = <Ended extends NodeJS.Signals | number, Failure, Services>(
   program: Effect.Effect<Ended, Failure, Services>,
-  shownOrigins: readonly (typeof LINE_ORIGINS)[number][],
 ) =>
   Effect.gen(function* () {
     const stdio = yield* Stdio.Stdio;
     const stopSignals = yield* listenToSignals(STOP_SIGNALS);
     const lines = yield* Queue.unbounded<ReturnType<typeof makeStandardErrorLine>, Cause.Done>();
     yield* Deferred.succeed(standardErrorLinesDeferred, lines);
-    const writer = yield* writeLines(
-      stdio,
-      lines,
-      shownOrigins,
-      isatty(STANDARD_ERROR_FILE_DESCRIPTOR),
-    ).pipe(Effect.interruptible, Effect.forkScoped);
+    const writer = yield* writeLines(stdio, lines, isatty(STANDARD_ERROR_FILE_DESCRIPTOR)).pipe(
+      Effect.interruptible,
+      Effect.forkScoped,
+    );
     const ended = yield* program;
     yield* Queue.end(lines);
     const linesWritten = Fiber.join(writer);
@@ -247,14 +243,6 @@ const restoreStandardStreamFlagsAfter = <Ended, Failure, Services>(
     return yield* program.pipe(Effect.tap(() => restoreStandardStreamFlags));
   }).pipe(Effect.scoped);
 
-const SHOWN_ORIGINS_OF_LOG_OPTION = {
-  debug: LINE_ORIGINS,
-  info: ["runner", "task", "status"],
-  error: ["runner"],
-} as const satisfies Record<
-  (typeof LOG_LEVEL_NAMES)[number],
-  readonly (typeof LINE_ORIGINS)[number][]
->;
 const runMain = Runtime.makeRunMain(({ fiber, teardown }) => {
   fiber.addObserver((taskExit) => {
     teardown(taskExit, (exitCode) => {
@@ -267,15 +255,12 @@ const RUN_PROCESS_FILE_PATH = Bun.fileURLToPath(import.meta.resolve("./start-the
 
 const isTaskOwnThread = Bun.main === RUN_PROCESS_FILE_PATH || isInsideTaskWorkerThread();
 
-const runTheRootTask = (
-  rootTask: {
-    readonly name: string;
-    readonly group: typeof RootTaskGroup.Type | null;
-    readonly checksForgottenTasks: boolean;
-    readonly flags: Readonly<Record<string, string>>;
-  },
-  log: (typeof LOG_LEVEL_NAMES)[number],
-) =>
+const runTheRootTask = (rootTask: {
+  readonly name: string;
+  readonly group: typeof RootTaskGroup.Type | null;
+  readonly checksForgottenTasks: boolean;
+  readonly flags: Readonly<Record<string, string>>;
+}) =>
   Effect.gen(function* () {
     const signals = yield* listenToSignals([...STOP_SIGNALS, ...JOB_CONTROL_SIGNALS]);
     const supervision = yield* Effect.promise(() => import("../../supervise-the-run/index.ts"));
@@ -290,7 +275,6 @@ const runTheRootTask = (
           checksForgottenTasks: rootTask.checksForgottenTasks,
           flags: rootTask.flags,
           scriptFilePath: Bun.main,
-          log,
         },
         (unknownOwnership) =>
           printFailureNow(unknownOwnership).pipe(Effect.provideContext(services)),
@@ -301,25 +285,19 @@ const runTheRootTask = (
       );
   });
 
-const superviseTheRunInThisProcess = (
-  rootTask: Parameters<typeof runTheRootTask>[0],
-  log: (typeof LOG_LEVEL_NAMES)[number],
-) =>
+const superviseTheRunInThisProcess = (rootTask: Parameters<typeof runTheRootTask>[0]) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     yield* setProjectDirectoryPath(path.dirname(Bun.main));
-    return yield* runTheRootTask(rootTask, log);
+    return yield* runTheRootTask(rootTask);
   }).pipe(Effect.scoped);
 
 const startSupervision = Runtime.makeRunMain(constVoid);
 
-const superviseTheRun = (
-  rootTask: Parameters<typeof runTheRootTask>[0],
-  log: (typeof LOG_LEVEL_NAMES)[number],
-) =>
+const superviseTheRun = (rootTask: Parameters<typeof runTheRootTask>[0]) =>
   Effect.callback<NodeJS.Signals | number>((resume) => {
     startSupervision(
-      superviseTheRunInThisProcess(rootTask, log).pipe(
+      superviseTheRunInThisProcess(rootTask).pipe(
         Effect.provide([BunServices.layer, BunCrypto.layerSecureRandom]),
         Effect.uninterruptible,
         Effect.exit,
@@ -427,7 +405,7 @@ const startTheDefaultExportOnceLoaded = Effect.gen(function* () {
               : decodeTaskFlags(listedTask.name, listedTask.flags, root.flags),
           { discard: true },
         );
-        return yield* superviseTheRun(root, yield* readLogLevelName());
+        return yield* superviseTheRun(root);
       }),
   });
 }).pipe(
@@ -454,7 +432,6 @@ export const startTheRun = () => {
   runMain(
     Effect.gen(function* () {
       const runArgument = yield* takeRunArgument;
-      const { log } = runArgument;
       return yield* Effect.gen(function* () {
         const signals = yield* listenToSignals(STOP_SIGNALS);
         const signalsToAcknowledge = yield* listenToSignals(STOP_SIGNALS);
@@ -468,11 +445,9 @@ export const startTheRun = () => {
         return yield* mainThread.runRootTaskFiber.pipe(
           Effect.provide(mainThread.MainThreadLive(runArgument, signals, supervisorProcessId)),
           mainThread.exitCodeOfTheRun,
-          Effect.provide([mainThread.StopStateLive, mainThread.RunDirectoryLive]),
+          Effect.provide(mainThread.StopStateLive),
         );
-      }).pipe(Effect.scoped, (program) =>
-        printLinesDuring(program, SHOWN_ORIGINS_OF_LOG_OPTION[log]),
-      );
+      }).pipe(Effect.scoped, printLinesDuring);
     }).pipe(
       Effect.catchCause((cause) =>
         Cause.hasDies(cause)

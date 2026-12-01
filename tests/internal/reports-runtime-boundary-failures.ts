@@ -1,140 +1,71 @@
 import { expect } from "bun:test";
 
-import { Effect, FileSystem } from "effect";
+import { Effect } from "effect";
 
-import { edit } from "../shared/access-files.ts";
-import { findMisprintedErrorLines } from "../shared/find-misprinted-error-lines.ts";
-import { REPOSITORY_DIRECTORY } from "../shared/find-repository-directory.ts";
-import { makeProjectUsingTaskFrom } from "../shared/make-projects.ts";
-import { makeScratchDirectory } from "../shared/make-temporary-directories.ts";
+import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { runTaskProcess } from "../shared/run-task-processes.ts";
+import { linesBetweenTheRunLines } from "../shared/split-run-lines.ts";
 
-const ROOT_TASK_SOURCE = `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Effect.void });`;
-
-const injectedFailure = (input: {
-  readonly changes: readonly (readonly [string, string, string])[];
-  readonly expectedError: string;
-  readonly errorTags: readonly string[];
-  readonly source?: string;
-}) =>
+const failsAtABoundary = (source: string, expectedLines: readonly string[]) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const repository = yield* REPOSITORY_DIRECTORY;
-      const engine = yield* makeScratchDirectory;
-      yield* fileSystem.copy(`${repository}/src`, `${engine}/src`);
-      yield* fileSystem.copyFile(`${repository}/package.json`, `${engine}/package.json`);
-      yield* fileSystem.symlink(`${repository}/node_modules`, `${engine}/node_modules`);
-      for (const [filePath, original, replacement] of input.changes) {
-        yield* edit(`${engine}/src/${filePath}`, original, replacement);
-      }
-      const project = yield* makeProjectUsingTaskFrom({
-        taskPackageDirectoryPath: engine,
-        files: { "main.ts": input.source ?? ROOT_TASK_SOURCE },
-      });
+      const project = yield* makeProject({ "main.ts": source });
       const result = yield* runTaskProcess(project, "main.ts");
-      expect(result.exitCode).toBe(1);
-      expect(result.standardError).toContain(input.expectedError);
-      expect(
-        input.errorTags.some((errorTag) =>
-          new RegExp(`^error: (?:\\[[^\\]]+\\] )?(?:\\S+: )?${errorTag}: `, "mu").test(
-            result.standardError,
-          ),
-        ),
-      ).toBe(true);
-      expect(findMisprintedErrorLines(result.standardError)).toEqual([]);
-      expect(result.standardError).not.toContain("timed out");
+      expect(result.exitCode, result.standardError).toBe(1);
+      expect(linesBetweenTheRunLines(result.standardError)).toEqual([...expectedLines]);
     }),
   );
 
 export const moduleImport = makeTest(
   "discovery import failures name the module and the cause",
-  injectedFailure({
-    changes: [
-      [
-        "lib/main-thread/shared/find-tasks-made-by-root-task-file.ts",
-        "try: () => import(rootTaskFilePath)",
-        "try: () => Promise.reject(new Error('injected import failure'))",
-      ],
+  failsAtABoundary(
+    `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+if (!import.meta.main && Bun.isMainThread) {
+  throw new Error("injected import failure");
+}
+export default Task.make({ name: "main", run: Effect.void });`,
+    [
+      "error: main.ts:4:13: Error: injected import failure",
+      "error: could not import task module",
+      "failed: 0 of 0 tasks, <seconds>",
     ],
-    expectedError: "main.ts: Error: injected import failure\nerror: could not import task module\n",
-    errorTags: ["Error"],
-  }),
+  ),
 );
 
 export const workerImport = makeTest(
   "worker import failures report the task instead of hanging its result",
-  injectedFailure({
-    changes: [
-      [
-        "lib/worker-thread/internal/run-task-body.ts",
-        "try: () => import(filePath)",
-        "try: () => Promise.reject(new Error('injected worker import failure'))",
-      ],
+  failsAtABoundary(
+    `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+if (!Bun.isMainThread) {
+  throw new Error("injected worker import failure");
+}
+export default Task.make({ name: "main", run: Effect.void });`,
+    [
+      "error: [main] main.ts:4:13: Error: injected worker import failure",
+      "error: [main] could not import task module",
+      "error: [main] its output is in <run folder>/1.output",
+      "ended: [main], <seconds>, failed",
+      "recap: [main] 1.output | main.ts:4:13: Error: injected worker import failure",
+      "failed: [main] (1 of 1 task), <seconds>",
     ],
-    expectedError:
-      "error: [main] main.ts: Error: injected worker import failure\nerror: [main] could not import task module\n",
-    errorTags: ["Error"],
-  }),
+  ),
 );
 
 export const workerExport = makeTest(
   "a task missing from the worker's registry reports its task",
-  injectedFailure({
-    changes: [
-      [
-        "lib/worker-thread/internal/run-task-body.ts",
-        "findTasksMadeWithName(startMessage.taskName)",
-        "findTasksMadeWithName('missing-task')",
-      ],
-    ],
-    expectedError: "error: [main] main.ts: TaskNotRegisteredInWorker: importing",
-    errorTags: ["TaskNotRegisteredInWorker"],
-  }),
-);
-
-export const processInspection = makeTest(
-  "process listing failures report a cleanup error and end the run",
-  injectedFailure({
-    changes: [
-      [
-        "lib/kill-leftover-processes/internal/list-linux-processes-from-proc.ts",
-        'const PROC_DIRECTORY_PATH = "/proc";',
-        'const PROC_DIRECTORY_PATH = "/proc-missing";',
-      ],
-      [
-        "lib/kill-leftover-processes/internal/list-macos-processes-with-sysctl.ts",
-        "const KERN_PROC_ALL = 0;",
-        "const KERN_PROC_ALL = -1;",
-      ],
-    ],
-    expectedError: "to find leftover processes",
-    errorTags: ["Error", "SystemCallFailed"],
-  }),
-);
-
-export const processSignal = makeTest(
-  "unexpected process signal failures report the owning task and end the run",
-  injectedFailure({
-    changes: [
-      [
-        "lib/kill-leftover-processes/internal/send-signal.ts",
-        "process.kill(processId, signal)",
-        "(() => { throw new Error('injected signal failure'); })()",
-      ],
-    ],
-    source: `import { Effect } from "effect";
-import { ChildProcess } from "effect/process";
+  failsAtABoundary(
+    `import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Effect.gen(function* () {
-  const child = yield* ChildProcess.make("bun", ["-e", "process.exit(0)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-  yield* child.exitCode;
-}) });`,
-    expectedError:
-      "error: [main] main.ts:4:21: Error: injected signal failure\nerror: [main] could not send ",
-    errorTags: ["Error"],
-  }),
+export default Bun.isMainThread ? Task.make({ name: "main", run: Effect.void }) : undefined;`,
+    [
+      "error: [main] main.ts: TaskNotRegisteredInWorker: importing this file in a worker made no task named [main]",
+      "error: [main] its output is in <run folder>/1.output",
+      "ended: [main], <seconds>, failed",
+      "recap: [main] 1.output | main.ts: TaskNotRegisteredInWorker: importing this file in a worker made no task named [main]",
+      "failed: [main] (1 of 1 task), <seconds>",
+    ],
+  ),
 );

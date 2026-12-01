@@ -18,7 +18,7 @@ const RECAP_LINE_START = "recap: ";
 
 const BUN_STACK_FRAME = /^\s+at (?<framePath>\/.+):\d+:\d+$/u;
 
-const TASK_SOURCE_DIRECTORY_PATH = new URL("../../src/", import.meta.url).pathname;
+const TASK_SOURCE_DIRECTORY_PATH = new URL(".", import.meta.resolve("@sshkeda/task")).pathname;
 
 const isBunRuntimeErrorOutsideTask = (line: string, nextLine: string | undefined) => {
   const isNotFollowedRuntimeError = !line.startsWith("error: ") || nextLine === undefined;

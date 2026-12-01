@@ -1,8 +1,17 @@
-import { Cause, Context, Deferred, Effect, Exit, FiberSet, Option, Schema } from "effect";
+import {
+  Cause,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  FiberSet,
+  Option,
+  Schema,
+  Stream,
+} from "effect";
 import type { FileSystem, Path } from "effect";
 
-import type { TaskMadeInBody } from "../../../../../shared/rpc.ts";
-import type { TaskRequestFailure } from "../../../../../shared/task-errors.ts";
 import { TASK_PACKAGE } from "../../../../../shared/task-package.ts";
 import { failRunOnFailure, failTask } from "../../../shared/fail-run.ts";
 import {
@@ -10,10 +19,12 @@ import {
   StopRequested,
   TaskCleanupCutOff,
 } from "../../../shared/main-thread-errors.ts";
-import type { ProcessGroups } from "../../../shared/provide-process-groups.ts";
+import { DiscoveredTasks } from "../../../shared/provide-discovered-tasks.ts";
+import { ProcessGroups } from "../../../shared/provide-process-groups.ts";
 import type { RunRootTaskConfig } from "../../../shared/provide-run-root-task-config.ts";
 import { StopState } from "../../../shared/provide-stop-state.ts";
-import type { WorkerEvent, WorkerPool } from "../../../shared/provide-worker-pool.ts";
+import { WorkerPool } from "../../../shared/provide-worker-pool.ts";
+import type { FromWorker, WorkerEvent } from "../../../shared/provide-worker-pool.ts";
 import { reportTaskFailure } from "../../../shared/report-task-failure.ts";
 import { TaskOutputFiles } from "../../../shared/write-task-output-files.ts";
 import type { TraceFile } from "../../../shared/write-trace-file.ts";
@@ -41,190 +52,265 @@ export const makeTaskRuns = Effect.gen(function* () {
     | WorkerPool
   >();
   const taskRunsState = yield* makeTaskRunsState;
+  const { tasksByName } = yield* DiscoveredTasks;
+  for (const [taskName, discoveredTask] of tasksByName ?? []) {
+    taskRunsState.discoveredTasksByName.set(taskName, discoveredTask);
+  }
   yield* (yield* StopState).readTaskLocationsFrom(taskRunsState.discoveredTasksByName);
   yield* (yield* TaskOutputFiles).readAwaitedTasksFrom(taskRunsState.runsByTaskName);
-  const resultDeferreds: Parameters<typeof runRequestedTask>[1] = new Map();
+  const taskResults: Parameters<typeof runRequestedTask>[1] = new Map();
   const {
     discoveredTasksByName,
     taskNamesWhoseFailureReachedAnAwaitingTask,
     runsByTaskName: taskRunsByName,
     markFailed,
   } = taskRunsState;
-  const requestDependencyTaskResult = (
-    dependencyTaskName: string,
-    requestingTaskName: string,
-    dependencyTaskFilePath: string | null,
-    dependencyTaskMadeInBody: typeof TaskMadeInBody.Type | null,
-  ): Effect.Effect<Schema.Json | undefined, typeof TaskRequestFailure.Type> =>
-    runRequestedDependencyTask(
-      taskRunsState,
-      resultDeferreds,
-      dependencyTaskName,
-      requestingTaskName,
-      dependencyTaskFilePath,
-      dependencyTaskMadeInBody,
-    ).pipe(Effect.provide(taskExecutionServices));
-  return {
-    registerDiscoveredTasks: (
-      entries: ReadonlyMap<string, Parameters<typeof discoveredTasksByName.set>[1]>,
-    ) =>
-      Effect.sync(() => {
-        for (const [taskName, discoveredTask] of entries) {
-          discoveredTasksByName.set(taskName, discoveredTask);
+  const prepareDependencyRequest = (
+    requested: typeof FromWorker.cases.TaskFiberRequestedTask.Type,
+    workerId: number,
+  ) =>
+    runRequestedDependencyTask(taskRunsState, taskResults, requested, workerId).pipe(
+      Effect.map((request) => ({
+        ...request,
+        awaitResult: request.awaitResult.pipe(Effect.provide(taskExecutionServices)),
+      })),
+      Effect.catch((error) => Effect.succeed({ awaitResult: Effect.fail(error) })),
+      Effect.provide(taskExecutionServices),
+    );
+  const handleWorkerEvents = (events: readonly (typeof WorkerEvent.Type)[]) =>
+    Effect.forEach(
+      splitWorkerEvents(
+        taskRunsState,
+        prepareDependencyRequest,
+        {
+          workers: Context.get(taskExecutionServices, WorkerPool),
+          processes: Context.get(taskExecutionServices, ProcessGroups),
+        },
+        events,
+      ),
+      (step) => step.pipe(failRunOnFailure(markFailed), Effect.provide(taskExecutionServices)),
+      { discard: true },
+    );
+  const stopAll = Effect.gen(function* () {
+    const stopState = yield* StopState;
+    const isEndedByAStop = isStopRequested(yield* stopState.outcome);
+    yield* stopState.begin;
+    if (isEndedByAStop) {
+      for (const [taskName, taskRun] of taskRunsByName) {
+        if (TaskRunStatus.guards.Serving(taskRun.status)) {
+          yield* taskRunsState.markServedStopped(taskName);
         }
-      }),
+      }
+    }
+    yield* FiberSet.clear(taskRunsState.taskFibers);
+    yield* Effect.forEach(
+      taskRunsByName.values(),
+      (taskRun) =>
+        taskRun.stop
+          .move(TaskStopEvent.cases.EndRun.make({}))
+          .pipe(
+            Effect.flatMap(([, action]) =>
+              action === "interruptRequests"
+                ? interruptDependencyRequests(
+                    taskRun,
+                    Context.get(taskExecutionServices, WorkerPool),
+                  )
+                : Effect.void,
+            ),
+          ),
+      { discard: true },
+    );
+    const workerWatches = yield* FiberSet.make<void, never>();
+    const unorderedStops = Array.from(taskRunsByName, ([taskName, taskRun]) => ({
+      taskName,
+      isServing: TaskRunStatus.guards.Serving(taskRun.status),
+      isCompleted: TaskRunOutcome.guards.Passed(taskRun.outcome),
+      requestedTaskNames: taskRun.bodyRequestedTaskNames,
+      stopped: Deferred.makeUnsafe<void>(),
+    }));
+    const stopsByTaskName = new Map(unorderedStops.map((stop) => [stop.taskName, stop]));
+    const requestersByStop = new Map(
+      unorderedStops.map((stop) => [stop, new Array<(typeof unorderedStops)[number]>()]),
+    );
+    for (const requester of unorderedStops) {
+      for (const taskName of requester.requestedTaskNames) {
+        const requested = stopsByTaskName.get(taskName);
+        if (requested !== undefined) {
+          requestersByStop.get(requested)?.push(requester);
+        }
+      }
+    }
+    const servingTasksReachedByStop = new Map(
+      unorderedStops.map((stop) => [stop, new Array<(typeof unorderedStops)[number]>()]),
+    );
+    for (const served of unorderedStops.filter((stop) => stop.isServing)) {
+      const reached = new Set<(typeof unorderedStops)[number]>();
+      const toWalk = [served];
+      for (const stop of toWalk) {
+        for (const requester of requestersByStop.get(stop) ?? []) {
+          if (!reached.has(requester)) {
+            reached.add(requester);
+            if (requester !== served) {
+              servingTasksReachedByStop.get(requester)?.push(served);
+            }
+            if (requester.isCompleted) {
+              toWalk.push(requester);
+            }
+          }
+        }
+      }
+    }
+    const findServingTasksReachedBy = (requester: (typeof unorderedStops)[number]) =>
+      servingTasksReachedByStop.get(requester) ?? [];
+    const requestedBeforeRequesters = new Array<(typeof unorderedStops)[number]>();
+    const visitedStops = new Set<(typeof unorderedStops)[number]>();
+    const requestPath = new Array<(typeof unorderedStops)[number]>();
+    const servingCycles = new Array<ServingTaskRequestsItself>();
+    const visit = (stop: (typeof unorderedStops)[number]) => {
+      if (visitedStops.has(stop)) {
+        return;
+      }
+      visitedStops.add(stop);
+      requestPath.push(stop);
+      for (const requested of findServingTasksReachedBy(stop)) {
+        if (requestPath.includes(requested)) {
+          servingCycles.push(
+            new ServingTaskRequestsItself({
+              taskName: stop.taskName,
+              cycle: [stop, ...requestPath.slice(requestPath.indexOf(requested))].map(
+                (cycleStop) => cycleStop.taskName,
+              ),
+            }),
+          );
+        }
+        visit(requested);
+      }
+      requestPath.pop();
+      requestedBeforeRequesters.push(stop);
+    };
+    for (const stop of unorderedStops) {
+      visit(stop);
+    }
+    yield* Effect.forEach(
+      servingCycles,
+      (servingCycle) =>
+        stopState
+          .recordFirstFailure(servingCycle)
+          .pipe(Effect.andThen(failTask(servingCycle, markFailed))),
+      { discard: true },
+    );
+    const stops = requestedBeforeRequesters.toReversed();
+    const earlierStops = new Set<(typeof unorderedStops)[number]>();
+    const earlierRequestersByStop = new Map<
+      (typeof unorderedStops)[number],
+      (typeof unorderedStops)[number][]
+    >();
+    for (const requester of stops) {
+      earlierStops.add(requester);
+      for (const served of findServingTasksReachedBy(requester)) {
+        if (!earlierStops.has(served)) {
+          const earlierRequesters = earlierRequestersByStop.get(served) ?? [];
+          earlierRequesters.push(requester);
+          earlierRequestersByStop.set(served, earlierRequesters);
+        }
+      }
+    }
+    yield* Effect.forEach(
+      stops,
+      (stop) =>
+        Effect.forEach(
+          earlierRequestersByStop.get(stop) ?? [],
+          (requester) => Deferred.await(requester.stopped),
+          { discard: true },
+        ).pipe(
+          Effect.andThen(
+            stopTask(
+              taskRunsState,
+              stop.taskName,
+              (watch) => FiberSet.run(workerWatches, watch).pipe(Effect.asVoid),
+              {
+                workers: Context.get(taskExecutionServices, WorkerPool),
+                processes: Context.get(taskExecutionServices, ProcessGroups),
+              },
+            ),
+          ),
+          failRunOnFailure(markFailed),
+          Effect.ensuring(Deferred.done(stop.stopped, Exit.void)),
+        ),
+      { concurrency: "unbounded", discard: true },
+    );
+  }).pipe(Effect.scoped, Effect.provide(taskExecutionServices));
+  const findTaskNamesStillInBodyOrCleanup = Effect.sync(() =>
+    [...taskRunsByName]
+      .filter(
+        ([, taskRun]) =>
+          isInBody(taskRun.status) && !hasCleanupLimitPassed(taskRun.stop.readStage()),
+      )
+      .map(([taskName]) => taskName),
+  );
+  const reportStopsCutOff = (cutOffTaskNames: readonly string[]) =>
+    Effect.forEach(
+      cutOffTaskNames,
+      (taskName) => {
+        const cutOff = new TaskCleanupCutOff({ taskName });
+        return markFailed(taskName, cutOff).pipe(
+          Effect.andThen(taskRunsState.recordCleanupFailure(taskName, cutOff)),
+          Effect.andThen(reportTaskFailure(taskName, Cause.fail(cutOff))),
+        );
+      },
+      { discard: true },
+    ).pipe(Effect.provide(taskExecutionServices));
+  const endRun = Effect.fn(function* (workerEventHandlingFiber: Fiber.Fiber<void>) {
+    const shutdown = yield* StopState;
+    const workerPool = Context.get(taskExecutionServices, WorkerPool);
+    yield* stopAll.pipe(Effect.raceFirst(shutdown.awaitForcedStop));
+    const processGroups = Context.get(taskExecutionServices, ProcessGroups);
+    const killAllProcessGroups = shutdown.isForced.pipe(
+      Effect.flatMap(processGroups.killAll),
+      failRunOnFailure(markFailed),
+    );
+    const finalizerCommandsWouldEndUnreportedWithTheirWorkers = yield* shutdown.isForced;
+    if (finalizerCommandsWouldEndUnreportedWithTheirWorkers) {
+      yield* workerPool.awaitPostedBodyStartsHandled;
+      const cutOffTaskNames = yield* findTaskNamesStillInBodyOrCleanup;
+      yield* workerPool.terminateAllWorkers;
+      yield* killAllProcessGroups;
+      yield* reportStopsCutOff(cutOffTaskNames);
+    }
+    yield* workerPool.requestExitOfAllWorkers;
+    const workersGone = yield* Deferred.make<false>();
+    yield* Effect.all(
+      [
+        workerPool.awaitWorkerShutdown.pipe(Effect.ensuring(Deferred.succeed(workersGone, false))),
+        Effect.raceFirst(
+          shutdown.awaitForcedStop.pipe(Effect.as(true)),
+          Deferred.await(workersGone),
+        ).pipe(Effect.flatMap((forced) => (forced ? killAllProcessGroups : Effect.void))),
+      ],
+      { concurrency: "unbounded", discard: true },
+    );
+    yield* killAllProcessGroups;
+    yield* Fiber.await(workerEventHandlingFiber);
+    return yield* shutdown.outcome;
+  });
+  return {
     requestRootTaskResult: (taskName: string) =>
-      runRequestedTask(taskRunsState, resultDeferreds, taskName).pipe(
+      runRequestedTask(taskRunsState, taskResults, taskName).pipe(
         Effect.tapError(() =>
           Effect.sync(() => taskNamesWhoseFailureReachedAnAwaitingTask.add(taskName)),
         ),
         Effect.provide(taskExecutionServices),
       ),
-    requestDependencyTaskResult,
-    handleWorkerEvents: (events: readonly (typeof WorkerEvent.Type)[]) =>
-      Effect.forEach(
-        splitWorkerEvents(taskRunsState, requestDependencyTaskResult, events),
-        (step) => step.pipe(failRunOnFailure(markFailed), Effect.provide(taskExecutionServices)),
-        { discard: true },
+    handleWorkerEventsAsTheyArrive: Effect.suspend(() =>
+      Context.get(taskExecutionServices, WorkerPool).events.pipe(
+        Stream.groupByKey((workerEvent) => workerEvent.workerId),
+        Stream.mapEffect(([, events]) => Stream.runForEachArray(events, handleWorkerEvents), {
+          concurrency: "unbounded",
+        }),
+        Stream.runDrain,
       ),
-    stopAll: Effect.gen(function* () {
-      const stopState = yield* StopState;
-      const isEndedByAStop = isStopRequested(yield* stopState.outcome);
-      yield* stopState.begin;
-      if (isEndedByAStop) {
-        for (const [taskName, taskRun] of taskRunsByName) {
-          if (TaskRunStatus.guards.Serving(taskRun.status)) {
-            yield* taskRunsState.markServedStopped(taskName);
-          }
-        }
-      }
-      yield* FiberSet.clear(taskRunsState.taskFibers);
-      yield* Effect.forEach(
-        taskRunsByName.values(),
-        (taskRun) =>
-          taskRun.stop
-            .move(TaskStopEvent.cases.EndRun.make({}))
-            .pipe(
-              Effect.flatMap(([, action]) =>
-                action === "interruptRequests" ? interruptDependencyRequests(taskRun) : Effect.void,
-              ),
-            ),
-        { discard: true },
-      );
-      const workerWatches = yield* FiberSet.make<void, never>();
-      const unorderedStops = Array.from(taskRunsByName, ([taskName, taskRun]) => ({
-        taskName,
-        isServing: TaskRunStatus.guards.Serving(taskRun.status),
-        isCompleted: TaskRunOutcome.guards.Passed(taskRun.outcome),
-        requestedTaskNames: taskRun.bodyRequestedTaskNames,
-        stopped: Deferred.makeUnsafe<void>(),
-      }));
-      const stopsByTaskName = new Map(unorderedStops.map((stop) => [stop.taskName, stop]));
-      const requestersByStop = new Map(
-        unorderedStops.map((stop) => [stop, new Array<(typeof unorderedStops)[number]>()]),
-      );
-      for (const requester of unorderedStops) {
-        for (const taskName of requester.requestedTaskNames) {
-          const requested = stopsByTaskName.get(taskName);
-          if (requested !== undefined) {
-            requestersByStop.get(requested)?.push(requester);
-          }
-        }
-      }
-      const servingTasksReachedByStop = new Map(
-        unorderedStops.map((stop) => [stop, new Array<(typeof unorderedStops)[number]>()]),
-      );
-      for (const served of unorderedStops.filter((stop) => stop.isServing)) {
-        const reached = new Set<(typeof unorderedStops)[number]>();
-        const toWalk = [served];
-        for (const stop of toWalk) {
-          for (const requester of requestersByStop.get(stop) ?? []) {
-            if (!reached.has(requester)) {
-              reached.add(requester);
-              if (requester !== served) {
-                servingTasksReachedByStop.get(requester)?.push(served);
-              }
-              if (requester.isCompleted) {
-                toWalk.push(requester);
-              }
-            }
-          }
-        }
-      }
-      const findServingTasksReachedBy = (requester: (typeof unorderedStops)[number]) =>
-        servingTasksReachedByStop.get(requester) ?? [];
-      const requestedBeforeRequesters = new Array<(typeof unorderedStops)[number]>();
-      const visitedStops = new Set<(typeof unorderedStops)[number]>();
-      const requestPath = new Array<(typeof unorderedStops)[number]>();
-      const servingCycles = new Array<ServingTaskRequestsItself>();
-      const visit = (stop: (typeof unorderedStops)[number]) => {
-        if (visitedStops.has(stop)) {
-          return;
-        }
-        visitedStops.add(stop);
-        requestPath.push(stop);
-        for (const requested of findServingTasksReachedBy(stop)) {
-          if (requestPath.includes(requested)) {
-            servingCycles.push(
-              new ServingTaskRequestsItself({
-                taskName: stop.taskName,
-                cycle: [stop, ...requestPath.slice(requestPath.indexOf(requested))].map(
-                  (cycleStop) => cycleStop.taskName,
-                ),
-              }),
-            );
-          }
-          visit(requested);
-        }
-        requestPath.pop();
-        requestedBeforeRequesters.push(stop);
-      };
-      for (const stop of unorderedStops) {
-        visit(stop);
-      }
-      yield* Effect.forEach(
-        servingCycles,
-        (servingCycle) =>
-          stopState
-            .recordFirstFailure(servingCycle)
-            .pipe(Effect.andThen(failTask(servingCycle, markFailed))),
-        { discard: true },
-      );
-      const stops = requestedBeforeRequesters.toReversed();
-      const earlierStops = new Set<(typeof unorderedStops)[number]>();
-      const earlierRequestersByStop = new Map<
-        (typeof unorderedStops)[number],
-        (typeof unorderedStops)[number][]
-      >();
-      for (const requester of stops) {
-        earlierStops.add(requester);
-        for (const served of findServingTasksReachedBy(requester)) {
-          if (!earlierStops.has(served)) {
-            const earlierRequesters = earlierRequestersByStop.get(served) ?? [];
-            earlierRequesters.push(requester);
-            earlierRequestersByStop.set(served, earlierRequesters);
-          }
-        }
-      }
-      yield* Effect.forEach(
-        stops,
-        (stop) =>
-          Effect.forEach(
-            earlierRequestersByStop.get(stop) ?? [],
-            (requester) => Deferred.await(requester.stopped),
-            { discard: true },
-          ).pipe(
-            Effect.andThen(
-              stopTask(taskRunsState, stop.taskName, (watch) =>
-                FiberSet.run(workerWatches, watch).pipe(Effect.asVoid),
-              ),
-            ),
-            failRunOnFailure(markFailed),
-            Effect.ensuring(Deferred.done(stop.stopped, Exit.void)),
-          ),
-        { concurrency: "unbounded", discard: true },
-      );
-    }).pipe(Effect.scoped, Effect.provide(taskExecutionServices)),
+    ),
+    endRun,
     awaitServingTaskClosure: (taskName: string) =>
       Effect.gen(function* () {
         const taskRun = taskRunsByName.get(taskName);
@@ -234,26 +320,6 @@ export const makeTaskRuns = Effect.gen(function* () {
         }
         yield* Deferred.await(taskRun.bodyFinishedDeferred);
       }),
-    findTaskNamesStillInBodyOrCleanup: Effect.sync(() =>
-      [...taskRunsByName]
-        .filter(
-          ([, taskRun]) =>
-            isInBody(taskRun.status) && !hasCleanupLimitPassed(taskRun.stop.readStage()),
-        )
-        .map(([taskName]) => taskName),
-    ),
-    reportStopsCutOff: (cutOffTaskNames: readonly string[]) =>
-      Effect.forEach(
-        cutOffTaskNames,
-        (taskName) => {
-          const cutOff = new TaskCleanupCutOff({ taskName });
-          return markFailed(taskName, cutOff).pipe(
-            Effect.andThen(taskRunsState.recordCleanupFailure(taskName, cutOff)),
-            Effect.andThen(reportTaskFailure(taskName, Cause.fail(cutOff))),
-          );
-        },
-        { discard: true },
-      ).pipe(Effect.provide(taskExecutionServices)),
     markFailed,
     describeOwnWork: (nowMilliseconds: number) =>
       Effect.gen(function* () {
@@ -286,12 +352,15 @@ export const makeTaskRuns = Effect.gen(function* () {
         ).length;
         return { ownWork, endedTaskCount };
       }),
-    counts: Effect.sync(() => {
+    counts: Effect.gen(function* () {
+      const startedWorkerCount = yield* Context.get(taskExecutionServices, WorkerPool)
+        .startedWorkerCount;
       const taskRuns = [...taskRunsByName];
+      const taskNames = [...new Set([...discoveredTasksByName.keys(), ...taskRunsByName.keys()])];
       return {
         total: taskRunsByName.size,
         taskNames: taskRuns.map(([taskName]) => taskName),
-        failedTaskNames: [...discoveredTasksByName.keys()].filter((taskName) => {
+        failedTaskNames: taskNames.filter((taskName) => {
           const taskRun = taskRunsByName.get(taskName);
           return (
             taskRun !== undefined &&
@@ -299,7 +368,7 @@ export const makeTaskRuns = Effect.gen(function* () {
             !taskRun.outcome.causedByAwaitedTasks
           );
         }),
-        stoppedTaskNames: [...discoveredTasksByName.keys()].filter((taskName) => {
+        stoppedTaskNames: taskNames.filter((taskName) => {
           const taskRun = taskRunsByName.get(taskName);
           return taskRun !== undefined && TaskRunOutcome.guards.Cancelled(taskRun.outcome);
         }),
@@ -310,6 +379,7 @@ export const makeTaskRuns = Effect.gen(function* () {
               !taskNamesWhoseFailureReachedAnAwaitingTask.has(taskName),
           )
           .map(([taskName]) => taskName),
+        startedWorkerCount,
       };
     }),
   };

@@ -8,6 +8,7 @@ import {
   FiberSet,
   Option,
   Ref,
+  Scheduler,
   Schema,
 } from "effect";
 
@@ -18,8 +19,11 @@ import { TASK_TRACE_LABEL_PREFIX } from "../../../../../../../shared/names-from-
 import { WorkerExited } from "../../../../../../../shared/process-errors.ts";
 import { TaskSetupTimedOut, TaskTimedOut } from "../../../../../../../shared/task-errors.ts";
 import { withTaskSpan } from "../../../../../../../shared/task-spans.ts";
+import type { TaskNotMadeWhileLoading, AwaitedTaskFailed } from "../../../../../../errors/index.ts";
 import { failRun, failTask } from "../../../../../shared/fail-run.ts";
 import { WorkerTerminatedForAnotherTask } from "../../../../../shared/main-thread-errors.ts";
+import type { TaskWorkerUnavailable } from "../../../../../shared/main-thread-errors.ts";
+import { ProcessGroups } from "../../../../../shared/provide-process-groups.ts";
 import { RunRootTaskConfig } from "../../../../../shared/provide-run-root-task-config.ts";
 import { StopState } from "../../../../../shared/provide-stop-state.ts";
 import { FromWorker, WorkerPool } from "../../../../../shared/provide-worker-pool.ts";
@@ -29,6 +33,7 @@ import type { makeTaskRun, makeTaskRunsState } from "../../../shared/define-task
 import {
   isBeforeBody,
   isOnWorker,
+  TaskRunEvent,
   TaskRunOutcome,
   TaskRunStatus,
 } from "../../../shared/define-task-run-status.ts";
@@ -106,8 +111,21 @@ const endsRunDirectly = Schema.is(
   Schema.Union([TaskSetupTimedOut, WorkerExited, WorkerTerminatedForAnotherTask]),
 );
 
-export const executeTask = Effect.fn(
-  function* (taskRunsState: Effect.Success<typeof makeTaskRunsState>, taskName: string) {
+export const executeTask = <Services>(
+  taskRunsState: Effect.Success<typeof makeTaskRunsState>,
+  taskName: string,
+  requestingWorkerId: number | null,
+  prepareTask: Effect.Effect<
+    void,
+    AwaitedTaskFailed | TaskNotMadeWhileLoading | TaskSetupTimedOut,
+    Services
+  >,
+  awaitWorkerUnavailable: Effect.Effect<never, TaskWorkerUnavailable> | undefined,
+  taskDefinitionFile: string | null,
+) => {
+  const ownTaskRun = taskRunsState.runsByTaskName.get(taskName);
+  return Effect.gen(function* () {
+    yield* prepareTask;
     yield* Effect.logInfo("task started").pipe(
       Effect.annotateLogs(`${TASK_TRACE_LABEL_PREFIX}.task`, taskName),
     );
@@ -126,6 +144,41 @@ export const executeTask = Effect.fn(
       discoveredTask.cleanupDuration,
     );
     const waitingForWorkerIdRef = yield* Ref.make<number | null>(null);
+    const workerSelectedRef = yield* Ref.make(false);
+    const startClaimRef = yield* Ref.make<
+      | { readonly claim: "assigned" | "handedOff"; readonly workerId: number }
+      | { readonly claim: "endedLocally" | "waiting"; readonly workerId: null }
+    >({ claim: "waiting", workerId: null });
+    const publishUnlessEndedLocally = <Failure, PublicationServices>(
+      claimedFrom: "assigned" | "waiting",
+      claim: "assigned" | "handedOff",
+      workerId: number,
+      publication: Effect.Effect<unknown, Failure, PublicationServices>,
+    ) =>
+      Ref.getAndUpdate(startClaimRef, (start) =>
+        start.claim === claimedFrom ? { claim, workerId } : start,
+      ).pipe(
+        Effect.flatMap((start) =>
+          start.claim === claimedFrom ? Effect.asVoid(publication) : Effect.interrupt,
+        ),
+        Effect.provideService(Scheduler.PreventSchedulerYield, true),
+      );
+    const endTaskNeverStarted = Effect.gen(function* () {
+      const start = yield* Ref.getAndUpdate(startClaimRef, (claimed) =>
+        claimed.claim === "handedOff"
+          ? claimed
+          : ({ claim: "endedLocally", workerId: null } as const),
+      );
+      if (start.claim !== "assigned") {
+        return;
+      }
+      yield* taskRunsState.moveTaskRun(taskName, TaskRunEvent.cases.End.make({}));
+      taskRunsState.refreshBodyClocks(taskName, yield* Clock.currentTimeMillis);
+      if (yield* Ref.get(workerSelectedRef)) {
+        yield* (yield* WorkerPool).recordTaskEnded(start.workerId);
+      }
+      yield* taskRunsState.endTaskSpanAfterWorker(taskName);
+    });
     const describeStepBeforeBody = () => {
       const waitingForWorkerId = Ref.getUnsafe(waitingForWorkerIdRef);
       if (!isBeforeBody(taskRun.status)) {
@@ -143,26 +196,47 @@ export const executeTask = Effect.fn(
       const workerPool = yield* WorkerPool;
       const workerId = yield* workerPool
         .selectWorkerIdForTask(
+          taskName,
           taskRunsState.readWorkerLoad,
-          (selectedWorkerId) => taskRunsState.recordWorkerAssignment(taskName, selectedWorkerId),
-          discoveredTask.madeOnWorkerId,
-          discoveredTask.isolated,
+          (selectedWorkerId) =>
+            Effect.uninterruptible(
+              publishUnlessEndedLocally(
+                "waiting",
+                "assigned",
+                selectedWorkerId,
+                taskRunsState.recordWorkerAssignment(taskName, selectedWorkerId),
+              ),
+            ),
+          discoveredTask.madeOnWorkerId ??
+            (discoveredTask.worker === "parent" ? requestingWorkerId : null),
+          discoveredTask.worker === "isolated",
           taskRunsState.awaitNextWorkerLoadChange,
         )
-        .pipe(withTaskSpan("setup", "wait for worker"));
+        .pipe(
+          Effect.tap(() => Ref.set(workerSelectedRef, true)),
+          withTaskSpan("setup", "wait for worker"),
+        );
       yield* setupClock.recordWorkerAssignment(workerId);
       yield* Effect.gen(function* () {
-        yield* workerPool.startTaskFiber(workerId, {
-          taskName,
-          rootTaskFilePath,
-          taskFilePath: discoveredTask.filePath,
-          runDirectoryPath: rootTaskPackageJsonDirectoryPath,
-          commandRecapDirectoryPath,
-          cleanup: discoveredTask.cleanupDuration,
-          traceId: taskRun.taskSpan.traceId,
-          spanId: taskRun.taskSpan.spanId,
-          standardInput: taskRunsState.rootTaskStandardInput.standardInput,
-        });
+        yield* Effect.uninterruptible(
+          publishUnlessEndedLocally(
+            "assigned",
+            "handedOff",
+            workerId,
+            workerPool.startTaskFiber(workerId, {
+              taskName,
+              rootTaskFilePath,
+              taskFilePath: discoveredTask.filePath,
+              taskDefinitionFile,
+              runDirectoryPath: rootTaskPackageJsonDirectoryPath,
+              commandRecapDirectoryPath,
+              cleanup: discoveredTask.cleanupDuration,
+              traceId: taskRun.taskSpan.traceId,
+              spanId: taskRun.taskSpan.spanId,
+              standardInput: taskRunsState.rootTaskStandardInput.standardInput,
+            }),
+          ),
+        );
         yield* Ref.set(waitingForWorkerIdRef, workerId);
         yield* Deferred.await(taskRun.bodyStartedAtMillisecondsDeferred).pipe(
           Effect.raceFirst(Deferred.await(taskRun.bodyFinishedDeferred)),
@@ -170,8 +244,10 @@ export const executeTask = Effect.fn(
       }).pipe(
         withTaskSpan("setup", "start task", { [`${TASK_TRACE_LABEL_PREFIX}.worker`]: workerId }),
       );
-    }).pipe((setup) =>
-      setupClock.limit(setup, () => describeStepBeforeBody() ?? "waiting for its body to start"),
+    }).pipe(
+      (setup) =>
+        setupClock.limit(setup, () => describeStepBeforeBody() ?? "waiting for its body to start"),
+      Effect.onExit(() => endTaskNeverStarted),
     );
     const timeoutDuration = discoveredTask.timeoutDuration;
     const awaitBodyOutcome = Effect.gen(function* () {
@@ -195,8 +271,11 @@ export const executeTask = Effect.fn(
         yield* failTask(timedOut, taskRunsState.markFailed);
         yield* FiberSet.run(
           taskRunsState.taskFibers,
-          stopTask(taskRunsState, taskName, (watch) =>
-            FiberSet.run(taskRunsState.taskFibers, watch).pipe(Effect.asVoid),
+          stopTask(
+            taskRunsState,
+            taskName,
+            (watch) => FiberSet.run(taskRunsState.taskFibers, watch).pipe(Effect.asVoid),
+            { workers: yield* WorkerPool, processes: yield* ProcessGroups },
           ),
         );
         return yield* timedOut;
@@ -242,36 +321,38 @@ export const executeTask = Effect.fn(
 
     yield* taskRunsState.markPassed(taskName);
     return outcome.value;
-  },
-  (effect, taskRunsState, taskName) =>
-    effect.pipe(
-      Effect.scoped,
-      Effect.onExit((taskExit) =>
-        Effect.gen(function* () {
-          const taskRun = taskRunsState.runsByTaskName.get(taskName);
-          const isTaskRunMissing = taskRun === undefined;
-          if (isTaskRunMissing) {
-            return;
-          }
+  }).pipe(
+    (execution) =>
+      awaitWorkerUnavailable === undefined
+        ? execution
+        : Effect.raceFirst(execution, awaitWorkerUnavailable),
+    Effect.scoped,
+    Effect.onExit((taskExit) =>
+      Effect.gen(function* () {
+        const taskRun = taskRunsState.runsByTaskName.get(taskName);
+        const isOwnTaskRunMissing = taskRun === undefined || taskRun !== ownTaskRun;
+        if (isOwnTaskRunMissing) {
+          return;
+        }
 
-          taskRunsState.markEndedFromExit(taskName, taskExit);
-          if (TaskRunOutcome.guards.Cancelled(taskRun.outcome)) {
-            taskRun.taskSpan.event(RUN_ENDED_EVENT, yield* Clock.currentTimeNanos, {});
-          }
-          const failure = Exit.findErrorOption(taskExit);
-          const failedUnreportedWithMoreThanInterrupts =
-            Exit.isFailure(taskExit) &&
-            !Cause.hasInterruptsOnly(taskExit.cause) &&
-            !Option.exists(failure, isTaskTimedOut);
-          if (failedUnreportedWithMoreThanInterrupts) {
-            yield* reportTaskFailure(taskName, taskExit.cause);
-          }
-          const failureEndsRun = Option.isSome(failure) && endsRunDirectly(failure.value);
-          if (failureEndsRun) {
-            yield* (yield* StopState).recordFirstFailure(failure.value);
-          }
-          yield* taskRunsState.endTaskSpanAfterExecution(taskName);
-        }),
-      ),
+        taskRunsState.markEndedFromExit(taskName, taskExit);
+        if (TaskRunOutcome.guards.Cancelled(taskRun.outcome)) {
+          taskRun.taskSpan.event(RUN_ENDED_EVENT, yield* Clock.currentTimeNanos, {});
+        }
+        const failure = Exit.findErrorOption(taskExit);
+        const failedUnreportedWithMoreThanInterrupts =
+          Exit.isFailure(taskExit) &&
+          !Cause.hasInterruptsOnly(taskExit.cause) &&
+          !Option.exists(failure, isTaskTimedOut);
+        if (failedUnreportedWithMoreThanInterrupts) {
+          yield* reportTaskFailure(taskName, taskExit.cause);
+        }
+        const failureEndsRun = Option.isSome(failure) && endsRunDirectly(failure.value);
+        if (failureEndsRun) {
+          yield* (yield* StopState).recordFirstFailure(failure.value);
+        }
+        yield* taskRunsState.endTaskSpanAfterExecution(taskName);
+      }),
     ),
-);
+  );
+};

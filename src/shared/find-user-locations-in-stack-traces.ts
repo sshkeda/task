@@ -154,12 +154,14 @@ export const findConstructingLocation = (): string | undefined => {
   return userFrame === undefined ? undefined : describeFrame(userFrame);
 };
 
-export const findMakingLocation = (): string | undefined => {
-  const frames = readFramesAbove(findMakingLocation);
-  const makingFrame =
-    frames.find((frame) => isUserFrame(frame)) ??
-    frames.find((frame) => isOutsideTaskAndEffect(frame));
-  return makingFrame === undefined ? undefined : describeFrame(makingFrame);
+export const findMakingLocationAndDefinitionFile = () => {
+  const frames = readFramesAbove(findMakingLocationAndDefinitionFile);
+  const definitionFrame = frames.find((frame) => isOutsideTaskAndEffect(frame));
+  const makingFrame = frames.find((frame) => isUserFrame(frame)) ?? definitionFrame;
+  return {
+    location: makingFrame === undefined ? undefined : describeFrame(makingFrame),
+    definitionFile: definitionFrame === undefined ? null : definitionFrame.filePath,
+  };
 };
 
 export const findLocationInFile = (

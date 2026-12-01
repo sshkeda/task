@@ -2,17 +2,13 @@ import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
 import { Clock, Duration, Effect, Exit, FileSystem, Path, Schema } from "effect";
-import { OtlpExporter, OtlpSerialization } from "effect/observability";
 
 import taskPackageJson from "../../package.json" with { type: "json" };
-import { makeTraceFile } from "../../src/lib/main-thread/shared/write-trace-file.ts";
-import { availableParallelism } from "../../src/shared/read-environment-config.ts";
 import { countOccurrences } from "../shared/count-occurrences.ts";
 import { EXIT_CODE_AFTER_SIGINT } from "../shared/exit-codes-after-stop-signals.ts";
 import { failTestCleanup } from "../shared/fail-test-cleanup.ts";
 import { exitAsValue } from "../shared/failure-as-value.ts";
 import { makeProject } from "../shared/make-projects.ts";
-import { makeTemporaryDirectory } from "../shared/make-temporary-directories.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { findRunDirectoryPath } from "../shared/name-output-files.ts";
 import { readAttribute, readProjectRunsDirectory, readTraces } from "../shared/read-trace-files.ts";
@@ -34,10 +30,6 @@ const SPAN_STATUS_UNSET = 0;
 
 const SPAN_STATUS_OK = 1;
 
-const TRACE_ID_LENGTH = 32;
-
-const WORKER_ENDED_AT = 3n;
-
 const SPAN_STATUS_ERROR = 2;
 
 const SPAN_KIND_INTERNAL = 1;
@@ -55,6 +47,10 @@ const LOGGED_BEFORE_EXIT_COUNT = 500;
 const WORKER_EXIT_CODE = 7;
 
 const SPANS_BEFORE_EXIT_COUNT = 500;
+
+const SMALLEST_PEAK_MEMORY_BYTES = 16_777_216;
+
+const LARGEST_PEAK_MEMORY_BYTES = 17_179_869_184;
 
 const DAY_MILLISECONDS = Duration.toMillis(Duration.days(1));
 
@@ -155,6 +151,19 @@ export default Task.make({ name: "main", run: Effect.gen(function* () { return y
   cleanup: "5 seconds",
 });
 
+export const runPeakMemory = Task.make({
+  name: "the run span records the peak memory of the Task process, workers included, in bytes",
+  run: Effect.gen(function* () {
+    const [trace] = yield* readTraces(yield* traced);
+    const peakBytes = readAttribute(
+      trace?.findRunSpan()?.attributes ?? [],
+      "sshkeda_task.memory.peak_bytes",
+    );
+    expect(peakBytes).toBeGreaterThan(SMALLEST_PEAK_MEMORY_BYTES);
+    expect(peakBytes).toBeLessThan(LARGEST_PEAK_MEMORY_BYTES);
+  }),
+});
+
 export const fresh = Task.make({
   name: "a run writes its trace file as OTLP JSON lines in a run folder that only its owner can read and names that folder at the end",
   run: Effect.gen(function* () {
@@ -182,7 +191,7 @@ export const fresh = Task.make({
       `${projectRuns.directory}/main.ts`,
     );
     expect(readAttribute(run?.attributes ?? [], "process.exit.code")).toBe(0);
-    const parallelism = yield* availableParallelism;
+    const parallelism = navigator.hardwareConcurrency;
     expect(readAttribute(run?.attributes ?? [], "sshkeda_task.workers.available")).toBe(
       parallelism,
     );
@@ -245,7 +254,7 @@ export default Task.make({ name: "main", run: Effect.log("waiting").pipe(Effect.
       expect(run?.status.message).toBe("received SIGINT");
       const main = trace?.findTaskSpan("task", "main");
       expect(main?.status.code).toBe(SPAN_STATUS_UNSET);
-      expect(readAttribute(main?.attributes ?? [], "sshkeda_task.state")).toBe("cancelled");
+      expect(readAttribute(main?.attributes ?? [], "sshkeda_task.state")).toBe("stopped");
       expect(trace?.findTaskSpan("body", "main")?.status.code).toBe(SPAN_STATUS_UNSET);
       const listingLog = trace?.logs.find(
         (log) => log.body.stringValue === "listed processes to clean up",
@@ -729,63 +738,6 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
           .filter((span) => span.name === "true")
           .map((span) => [span.scope.name, span.status.code]),
       ).toEqual([["effect", SPAN_STATUS_OK]]);
-    }),
-  ),
-);
-
-const startedWorkerSpan = (spanId: string) => ({
-  traceId: "0".repeat(TRACE_ID_LENGTH),
-  spanId,
-  parentSpanId: null,
-  name: `span ${spanId}`,
-  kind: "internal" as const,
-  startTimeUnixNano: "1",
-  attributes: [["sshkeda_task.span.role", "body"] as const],
-});
-
-const exportedWorkerSpanJson = (spanId: string) =>
-  `{"traceId":"${"0".repeat(TRACE_ID_LENGTH)}","spanId":"${spanId}","name":"span ${spanId}","kind":1,"startTimeUnixNano":"1","endTimeUnixNano":"2","attributes":[],"droppedAttributesCount":0,"events":[],"droppedEventsCount":0,"status":{"code":0},"links":[],"droppedLinksCount":0}`;
-
-export const workerSpansLeftOpen = makeTest(
-  "the trace file makes up a worker's Task span only when nothing ended or exported it by the time the file closes, in whatever order its worker's reports and exit arrive",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const directory = yield* makeTemporaryDirectory();
-      const traceFilePath = `${directory}/run/trace.jsonl`;
-      const [exported, endedAfterExit, startedAfterExit, leftOpen] = [
-        "000000000000000a",
-        "000000000000000b",
-        "000000000000000c",
-        "000000000000000d",
-      ];
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const traceFile = yield* makeTraceFile({ traceFilePath, createdBelow: directory });
-          traceFile.recordWorkerTaskSpanStart(0, startedWorkerSpan(exported));
-          traceFile.writeWorkerSpan({
-            spanJson: exportedWorkerSpanJson(exported),
-            spanId: exported,
-            isTaskSpan: true,
-          });
-          traceFile.recordWorkerTaskSpanStart(0, startedWorkerSpan(endedAfterExit));
-          traceFile.recordWorkerTaskSpanStart(0, startedWorkerSpan(leftOpen));
-          traceFile.recordWorkerEnded(0, WORKER_ENDED_AT, {
-            errorType: "WorkerExited",
-            message: "worker 0 exited with code 7 before this span ended",
-          });
-          traceFile.recordWorkerTaskSpanEnd(endedAfterExit);
-          traceFile.recordWorkerTaskSpanEnd(exported);
-          traceFile.recordWorkerTaskSpanStart(0, startedWorkerSpan(startedAfterExit));
-          traceFile.recordWorkerTaskSpanEnd(startedAfterExit);
-        }).pipe(Effect.provide([OtlpExporter.layerFlusher, OtlpSerialization.layerJson])),
-      );
-      const text = yield* (yield* FileSystem.FileSystem).readFileString(traceFilePath);
-      expect(
-        [exported, endedAfterExit, startedAfterExit, leftOpen].map((spanId) =>
-          countOccurrences(text, `"spanId":"${spanId}"`),
-        ),
-      ).toEqual([1, 0, 0, 1]);
-      expect(countOccurrences(text, '"key":"error.type"')).toBe(1);
     }),
   ),
 );

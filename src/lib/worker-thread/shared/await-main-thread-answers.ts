@@ -9,6 +9,7 @@ import type {
   MainThreadRpcs,
   StandardInputRead,
   StartedProcess,
+  TaskDefinition,
   TaskMadeInBody,
 } from "../../../shared/rpc.ts";
 import type { TerminalCommand } from "../../../shared/run-in-terminal.ts";
@@ -58,6 +59,8 @@ export const makeMainThreadAnswers = Effect.fn(function* (
       requestingTaskName: string,
       dependencyTaskFilePath: string | null,
       dependencyTaskMadeInBody: typeof TaskMadeInBody.Type | null,
+      dependencyTaskDefinition: typeof TaskDefinition.Type | null,
+      dependencyUsesParentWorker: boolean,
     ) =>
       mainThread
         .RequestTask({
@@ -65,9 +68,14 @@ export const makeMainThreadAnswers = Effect.fn(function* (
           dependencyTaskName,
           dependencyTaskFilePath,
           dependencyTaskMadeInBody,
+          dependencyTaskDefinition,
+          dependencyUsesParentWorker,
         })
         .pipe(
-          Effect.catchTag("RpcClientError", (error) => dieUnlessAnswered(Effect.fail(error))),
+          Effect.catchTags({
+            RpcClientError: (error) => dieUnlessAnswered(Effect.fail(error)),
+            TaskFileImportThrew: (threw) => Effect.die(threw.defect),
+          }),
           Effect.map((answered) => answered.value),
           Effect.tapError((failure) =>
             isAwaitedTaskFailed(failure)

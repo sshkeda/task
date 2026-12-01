@@ -9,6 +9,7 @@ import {
   TASK_STATE_DIRECTORY_NAME,
   TASK_TRACE_LABEL_PREFIX,
 } from "../../../shared/names-from-package-json.ts";
+import { WorkerTraceRecord } from "../../../shared/rpc.ts";
 import type { RecordedTraceSpan, StartedTaskSpan } from "../../../shared/rpc.ts";
 import { TASK_PACKAGE } from "../../../shared/task-package.ts";
 import { TraceFileIncomplete } from "./main-thread-errors.ts";
@@ -301,21 +302,25 @@ export const makeTraceFile = Effect.fn(function* (input: {
     writeConsoleLogRecord: (...described: Parameters<typeof makeConsoleTraceLogRecord>) => {
       exporters.consoleLogRecords.push(makeConsoleTraceLogRecord(...described));
     },
-    writeWorkerSpan: (recordedSpan: typeof RecordedTraceSpan.Type) => {
-      openWorkerTaskSpans.delete(recordedSpan.spanId);
-      exporters.workerSpans.push(recordedSpan);
-    },
-    recordWorkerTaskSpanStart: (workerId: number, started: typeof StartedTaskSpan.Type) => {
-      openWorkerTaskSpans.set(started.spanId, { workerId, started });
-    },
-    recordWorkerTaskSpanUpdate: (updated: typeof StartedTaskSpan.Type) => {
-      const open = openWorkerTaskSpans.get(updated.spanId);
-      if (open !== undefined) {
-        openWorkerTaskSpans.set(updated.spanId, { workerId: open.workerId, started: updated });
-      }
-    },
-    recordWorkerTaskSpanEnd: (spanId: string) => {
-      openWorkerTaskSpans.delete(spanId);
+    recordWorkerTrace: (workerId: number, record: typeof WorkerTraceRecord.Type) => {
+      WorkerTraceRecord.match(record, {
+        SpanExported: (recordedSpan) => {
+          openWorkerTaskSpans.delete(recordedSpan.spanId);
+          exporters.workerSpans.push(recordedSpan);
+        },
+        TaskSpanStarted: ({ span: started }) => {
+          openWorkerTaskSpans.set(started.spanId, { workerId, started });
+        },
+        TaskSpanUpdated: ({ span: updated }) => {
+          const open = openWorkerTaskSpans.get(updated.spanId);
+          if (open !== undefined) {
+            openWorkerTaskSpans.set(updated.spanId, { workerId: open.workerId, started: updated });
+          }
+        },
+        TaskSpanEnded: ({ spanId }) => {
+          openWorkerTaskSpans.delete(spanId);
+        },
+      });
     },
     recordWorkerEnded: (
       workerId: number,

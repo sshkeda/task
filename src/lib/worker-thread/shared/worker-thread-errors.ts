@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 
+import { describeTaskMadeInTwoFiles } from "../../../shared/describe-task-made-in-two-files.ts";
 import { TASK_ERROR_FIELDS } from "../../../shared/error-fields.ts";
 import { joinMessages } from "../../../shared/join-messages.ts";
 import { nameTask } from "../../../shared/label-lines.ts";
@@ -45,5 +46,19 @@ export class TaskRegisteredAgainInWorker extends Schema.TaggedError<TaskRegister
 ) {
   public override get message() {
     return `importing this file in a worker made ${this.madeCount} tasks named ${nameTask(this.taskName)}`;
+  }
+}
+
+export class TaskMadeInTwoFiles extends Schema.TaggedError<TaskMadeInTwoFiles>()(
+  "TaskMadeInTwoFiles",
+  {
+    ...TASK_ERROR_FIELDS,
+    taskName: Schema.String,
+    location: Schema.UndefinedOr(Schema.String),
+    definitionFiles: Schema.Tuple([Schema.String, Schema.String]),
+  },
+) {
+  public override get message() {
+    return describeTaskMadeInTwoFiles(this.taskName, this.definitionFiles);
   }
 }

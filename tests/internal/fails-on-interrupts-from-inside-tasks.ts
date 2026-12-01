@@ -2,6 +2,10 @@ import { expect } from "bun:test";
 
 import { Effect } from "effect";
 
+import {
+  AWAIT_SIGNALS_SOURCE,
+  taskAwaitingTaskFileLineSource,
+} from "../shared/await-signals-in-fixtures.ts";
 import { EXIT_CODE_AFTER_SIGINT } from "../shared/exit-codes-after-stop-signals.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTemporaryDirectory } from "../shared/make-temporary-directories.ts";
@@ -281,18 +285,33 @@ export default Task.make({ name: "main", run: Effect.all([a, bad], { concurrency
     yield* expectTasksStoppedWithoutFailure(tasks, ran);
   });
 
+const TASKS_BESIDES_THE_STOPPED_ONES = 4;
+
 const expectTasksStoppedBySiblingTimeout = (
   tasks: Parameters<typeof expectTasksStoppedWithoutFailure>[0],
 ) =>
   Effect.gen(function* () {
     const ran = yield* runMainTaskSource(`${tasks.source}
-export const timed = Task.make({ name: "timed", run: Effect.never, timeout: "3 seconds", cleanup: "5 seconds" });
+${AWAIT_SIGNALS_SOURCE}
+${taskAwaitingTaskFileLineSource("waitingStarted", "[waiting] waiting")}
+export const timed = Task.make({ name: "timed", run: Effect.andThen(waitingStarted, Effect.never), timeout: "3 seconds", cleanup: "5 seconds" });
 export default Task.make({ name: "main", run: Effect.all([a, timed], { concurrency: "unbounded", discard: true }) });`);
     expect(ran.exitCode).toBe(1);
     const timedLines = printedErrorLinesOf(ran.standardError, "timed");
     expect(timedLines).toHaveLength(1);
     expect(timedLines[0]).toMatch(
       /^error: \[timed\] main\.ts:\d+:\d+: TaskTimedOut: timed out after 3s$/u,
+    );
+    const lines = ran.standardError.split("\n");
+    expect(lines).toContain("[waiting] waiting");
+    expect(printedErrorLinesOf(ran.standardError, "waitingStarted")).toEqual([]);
+    const taskCount = tasks.stoppedTaskNames.length + TASKS_BESIDES_THE_STOPPED_ONES;
+    const stoppedCount = tasks.stoppedTaskNames.length + 1;
+    expect(ran.standardError).toMatch(
+      new RegExp(
+        `^failed: \\[timed\\] \\(1 of ${String(taskCount)} tasks\\), ${String(stoppedCount)} stopped, [\\d.]+s$`,
+        "mu",
+      ),
     );
     yield* expectTasksStoppedWithoutFailure(tasks, ran);
   });
@@ -364,6 +383,36 @@ export default Task.make({ name: "main", run: Effect.all([interrupting, cleaning
         interruptedWithoutAFailure("interrupting", "main.ts:4:34"),
       ]);
       expect(printedErrorLinesOf(ran.standardError, "cleaning")).toEqual([]);
+    }),
+  ),
+);
+
+export const awaitInterruptedThenAwaitedAgain = makeTest(
+  "a body that stops waiting for a task it requested and then awaits it again gets that task's output from its one run, and the run passes",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const ran = yield* runMainTaskSource(
+        `import { writeFileSync } from "node:fs";
+import { Schema } from "effect";
+${AWAIT_SIGNALS_SOURCE}
+export const slow = Task.make({ name: "slow", output: Schema.String, run: Effect.gen(function* () {
+  yield* Effect.log("slow ran");
+  writeFileSync("slow-started", "");
+  yield* awaitFile("released");
+  return "slow output";
+}) });
+export default Task.make({ name: "main", run: Effect.gen(function* () {
+  const early = yield* Effect.raceFirst(slow.pipe(Effect.as("finished")), awaitFile("slow-started").pipe(Effect.as("stopped waiting")));
+  yield* Effect.log(\`early: \${early}\`);
+  writeFileSync("released", "");
+  yield* Effect.log(\`later: \${yield* slow}\`);
+}) });`,
+      );
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      const lines = ran.standardError.split("\n");
+      expect(lines.filter((line) => line === "[slow] slow ran")).toEqual(["[slow] slow ran"]);
+      expect(lines).toContain("[main] early: stopped waiting");
+      expect(lines).toContain("[main] later: slow output");
     }),
   ),
 );

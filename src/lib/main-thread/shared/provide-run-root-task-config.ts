@@ -39,8 +39,7 @@ const readRunRootTaskConfig = Effect.fn(function* (
   runArgument: Effect.Success<typeof takeRunArgument>,
   supervisorProcessId: number | null,
 ) {
-  const { rootTaskName, rootTaskGroup, checksForgottenTasks, flags, scriptFilePath, log } =
-    runArgument;
+  const { rootTaskName, rootTaskGroup, checksForgottenTasks, flags, scriptFilePath } = runArgument;
   yield* requireSupportedBunVersion(Bun.version);
   const fileSystem = yield* FileSystem.FileSystem;
   const runStartedAtMilliseconds = yield* Clock.currentTimeMillis;
@@ -71,7 +70,6 @@ const readRunRootTaskConfig = Effect.fn(function* (
     checksForgottenTasks,
     rootTaskGroup,
     flags,
-    log,
     workerCount,
     setupLimit,
     stateDirectoryPath,

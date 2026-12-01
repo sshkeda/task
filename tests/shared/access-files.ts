@@ -1,6 +1,6 @@
 import { Effect, FileSystem, Path } from "effect";
 
-import { MissingText } from "./test-errors.ts";
+import { MissingText, RepeatedText } from "./test-errors.ts";
 
 export const write = (file: string, text: string) =>
   Effect.gen(function* () {
@@ -25,4 +25,14 @@ export const edit = (file: string, before: string, after: string) =>
     }
 
     yield* write(file, text.replace(before, after));
+  });
+
+export const editOnce = (file: string, before: string, after: string) =>
+  Effect.gen(function* () {
+    const text = yield* read(file);
+    const isRepeated = text.indexOf(before) !== text.lastIndexOf(before);
+    if (isRepeated) {
+      return yield* new RepeatedText({ file, text: before });
+    }
+    yield* edit(file, before, after);
   });

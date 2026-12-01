@@ -11,11 +11,11 @@ const isTaskWorkerData = Schema.is(WorkerData);
 
 export const isInsideTaskWorkerThread = () => isTaskWorkerData(workerData);
 
-export const InsideTaskBody = Context.Reference<boolean>(`${TASK_PACKAGE.name}/InsideTaskBody`, {
-  defaultValue: () => false,
-});
+export const TaskBody = Context.Reference<{
+  readonly flags: Readonly<Record<string, string>>;
+} | null>(`${TASK_PACKAGE.name}/TaskBody`, { defaultValue: () => null });
 
-export const isInsideTaskBody = () => Fiber.getCurrent()?.getRef(InsideTaskBody) === true;
+export const isInsideTaskBody = () => (Fiber.getCurrent()?.getRef(TaskBody) ?? null) !== null;
 
 export const CurrentTaskName = Context.Reference<string | null>(
   `${TASK_PACKAGE.name}/CurrentTaskName`,
@@ -25,11 +25,6 @@ export const CurrentTaskName = Context.Reference<string | null>(
 export const CommandCalledAt = Context.Reference<string | null>(
   `${TASK_PACKAGE.name}/CommandCalledAt`,
   { defaultValue: () => null },
-);
-
-export const CommandLineFlags = Context.Reference<Readonly<Record<string, string>>>(
-  `${TASK_PACKAGE.name}/CommandLineFlags`,
-  { defaultValue: () => ({}) },
 );
 
 const logStreamOutput = (

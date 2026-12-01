@@ -471,6 +471,34 @@ process.exitCode = await shell.exited;`,
   ),
 );
 
+export const outputClosedAfterAFailure = makeTest(
+  "when standard error closes after a task already failed, the run is forced to stop and exits 1 for that failure, not 141",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", cleanup: "60 seconds", run: Effect.gen(function* () {
+  yield* Effect.addFinalizer(() => Effect.gen(function* () {
+    while (!(yield* Effect.promise(() => Bun.file("head-exited").exists()))) {
+      yield* Effect.sleep("10 millis");
+    }
+    yield* Effect.forever(Effect.andThen(Effect.log("cleaning up"), Effect.sleep("1 millis")));
+  }));
+  return yield* Effect.fail(new Error("boom"));
+}) });`,
+        "piped.ts": `const shell = Bun.spawn(["sh", "-c", \`(\${process.execPath} main.ts; echo $? > exit-code) 2>&1 | { head -n 2; exec 0<&-; touch head-exited; }\`], { stdio: ["ignore", "inherit", "inherit"] });
+process.exitCode = await shell.exited;`,
+      });
+      const piped = yield* runTaskProcess(project, "piped.ts");
+      expect(piped.standardOutput).toMatch(
+        /^run: \S+\/\nerror: \[main\] main\.ts:10:33: Error: boom\n$/u,
+      );
+      expect((yield* read(`${project.directory}/exit-code`)).trim()).toBe("1");
+    }),
+  ),
+);
+
 export const forcedIgnoresTerm = makeTest(
   "the first Ctrl-C waits on a finalizer stuck on a command that ignores SIGTERM, and a second Ctrl-C kills that command and exits 130",
   Effect.scoped(
@@ -1046,12 +1074,12 @@ export const deploy = Task.make({ name: "deploy", run: Effect.gen(function* () {
   yield* Effect.log("deploying");
   yield* Effect.never;
 }) });
-export const watch = Task.make({ name: "watch", run: Effect.never });
+export const watch = Task.make({ name: "watch", run: Effect.log("started").pipe(Effect.andThen(Effect.never)) });
 export default Task.make({ name: "main", run: Task.all([deploy, watch]) });`,
       });
 
       const command = yield* startTaskProcess(project, "main.ts");
-      yield* command.waitForLine("[deploy] deploying");
+      yield* command.waitForLines(["[deploy] deploying", "[watch] started"]);
       yield* command.sendSignal("INT");
       yield* command.waitForLine("[deploy] releasing lock");
       yield* command.sendSignal("INT");
@@ -1087,12 +1115,12 @@ export const deploy = Task.make({ name: "deploy", run: Effect.gen(function* () {
   yield* Effect.log("deploying");
   yield* Effect.never;
 }), cleanup: "1 second" });
-export const watch = Task.make({ name: "watch", run: Effect.never });
+export const watch = Task.make({ name: "watch", run: Effect.log("started").pipe(Effect.andThen(Effect.never)) });
 export default Task.make({ name: "main", run: Task.all([deploy, watch]) });`,
       });
 
       const command = yield* startTaskProcess(project, "main.ts");
-      yield* command.waitForLine("[deploy] deploying");
+      yield* command.waitForLines(["[deploy] deploying", "[watch] started"]);
       yield* command.sendSignal("INT");
 
       const exited = yield* command.waitForExit;
@@ -1483,6 +1511,8 @@ export default Task.make({
   ),
 );
 
+const STUBBORN_CLEANUP_SECONDS = 4;
+
 export const stoppedCommandIgnoresTerm = makeTest(
   "stopping a task whose command ignores SIGTERM prints no progress line, then SIGKILLs the command when the task's cleanup limit passes, so the run ends",
   Effect.scoped(
@@ -1506,6 +1536,16 @@ export default Task.make({ name: "main", run: Task.all([stubborn, failing]) });`
       expect(ran.standardError).not.toContain(STILL_STOPPING);
       expect(ran.standardError).not.toContain("did not exit within 5s");
       expect(ran.standardError).toMatch(/^failed: \S.*, [\d.]+s$/mu);
+      const lines = ran.standardError.split("\n");
+      expect(lines).toContain(
+        "error: [stubborn] main.ts:5:30: TaskCleanupTimedOut: its cleanup did not finish within 4s, so the run stopped waiting for it",
+      );
+      const summary =
+        /^failed: \[stubborn\] \[failing\] \(2 of 3 tasks\), (?<seconds>[\d.]+)s$/mu.exec(
+          ran.standardError,
+        );
+      expect(summary, ran.standardError).not.toBeNull();
+      expect(Number(summary?.groups?.["seconds"])).toBeGreaterThanOrEqual(STUBBORN_CLEANUP_SECONDS);
     }),
   ),
 );

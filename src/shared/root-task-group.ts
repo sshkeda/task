@@ -15,4 +15,7 @@ export const TaskListNotRecorded = Schema.Struct({
   given: Schema.String,
 });
 
-export const RootTaskGroup = Schema.Struct({ name: Schema.String, ...TaskGroup.fields });
+export const RootTaskGroup = Schema.Struct({
+  name: Schema.String,
+  ...TaskGroup.fields,
+});

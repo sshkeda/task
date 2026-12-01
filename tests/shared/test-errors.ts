@@ -28,6 +28,15 @@ export class MissingText extends Schema.TaggedError<MissingText>()("MissingText"
   }
 }
 
+export class RepeatedText extends Schema.TaggedError<RepeatedText>()("RepeatedText", {
+  file: Schema.String,
+  text: Schema.String,
+}) {
+  public override get message() {
+    return `${this.file} contains ${this.text} more than once`;
+  }
+}
+
 export class NeverPrinted extends Schema.TaggedError<NeverPrinted>()("NeverPrinted", {
   wanted: Schema.String,
   seen: Schema.String,

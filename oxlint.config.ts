@@ -13,10 +13,12 @@ export default lintConfig({
   "tests/shared/run-task-processes.ts": {
     allow: ["readsConfig", "spawnsCommands", "handlesEveryFailure"],
   },
-  "tests/internal/supervises-each-run.ts": { allow: ["pollsWithADeadline"] },
   "tests/shared/start-terminal-commands.ts": { allow: ["spawnsCommands", "pollsWithADeadline"] },
   "tests/internal/terminates-leftover-process-groups.ts": {
     allow: ["pollsWithADeadline", "spawnsCommands"],
+  },
+  "tests/lib/internal-units/internal/terminates-leftover-process-groups.ts": {
+    allow: ["spawnsCommands"],
   },
   "tests/internal/kills-processes-that-leave-their-session.ts": { allow: ["pollsWithADeadline"] },
   "tests/shared/is-process-alive.ts": { allow: ["pollsWithADeadline"] },
@@ -36,20 +38,13 @@ export default lintConfig({
     allow: ["spawnsCommands", "handlesEveryFailure"],
   },
   "src/shared/mark-task-worker-thread-contexts.ts": {
-    services: [
-      "InsideTaskBody",
-      "CurrentTaskName",
-      "CommandCalledAt",
-      "CommandLineFlags",
-      "TaskLines",
-    ],
+    services: ["TaskBody", "CurrentTaskName", "CommandCalledAt", "TaskLines"],
   },
   "src/lib/main-thread/shared/find-tasks-made-by-root-task-file.ts": {
     allow: ["importsDynamically"],
   },
   "src/lib/main-thread/shared/provide-discovered-tasks.ts": { services: ["DiscoveredTasks"] },
   "src/lib/main-thread/shared/provide-process-groups.ts": { services: ["ProcessGroups"] },
-  "src/lib/main-thread/internal/provide-run-directory.ts": { services: ["RunDirectory"] },
   "src/lib/main-thread/shared/provide-run-root-task-config.ts": { services: ["RunRootTaskConfig"] },
   "src/lib/main-thread/shared/provide-stop-state.ts": { services: ["StopState"] },
   "src/lib/main-thread/shared/write-task-output-files.ts": { services: ["TaskOutputFiles"] },
@@ -80,8 +75,13 @@ export default lintConfig({
     { allow: ["writesToTheTerminal"] },
   "tests/shared/make-projects.ts": { allow: ["spawnsCommands"] },
   "tests/internal/runs-commands.ts": { allow: ["spawnsCommands"] },
-  "tests/internal/lists-processes.ts": { allow: ["spawnsCommands"] },
-  "tests/internal/reports-each-killed-process-once.ts": {
+  "tests/lib/internal-units/internal/lists-processes.ts": { allow: ["spawnsCommands"] },
+  "tests/lib/internal-units/internal/runs-commands.ts": { allow: ["spawnsCommands"] },
+  "tests/shared/watch-run-processes.ts": { allow: ["pollsWithADeadline"] },
+  "tests/lib/internal-units/internal/cleans-up-cancelled-worker-requests.ts": {
+    allow: ["handlesEveryFailure"],
+  },
+  "tests/lib/internal-units/internal/reports-each-killed-process-once.ts": {
     allow: ["spawnsCommands", "handlesEveryFailure"],
   },
   "tests/internal/configures-runtime-state-directory.ts": { allow: ["spawnsCommands"] },

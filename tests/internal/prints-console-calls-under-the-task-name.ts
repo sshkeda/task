@@ -3,6 +3,7 @@ import { expect } from "bun:test";
 import { Effect, FileSystem } from "effect";
 
 import { read, write } from "../shared/access-files.ts";
+import { AWAIT_SIGNALS_SOURCE } from "../shared/await-signals-in-fixtures.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { findRunDirectoryPath, withSecondsNamed } from "../shared/name-output-files.ts";
@@ -188,61 +189,31 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
   ),
 );
 
-export const quietConsoleCalls = makeTest(
-  "with SSHKEDA_TASK_LOG=error, a body's console calls are left off the terminal and still written to the task's file",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "main.ts": `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Effect.sync(() => {
-  console.log("kept in the file");
-  console.error("also kept in the file");
-}) });`,
-      });
-      const ran = yield* runTaskProcess(project, "main.ts", { SSHKEDA_TASK_LOG: "error" });
-      expect(ran.exitCode, ran.standardError).toBe(0);
-      expect(linesBetweenTheRunLines(ran.standardError)).toEqual(["passed: 1 task, <seconds>"]);
-      expect(
-        yield* read(`${findRunDirectoryPath(ran.standardError)}/1.output`).pipe(
-          Effect.map((written) => withSecondsNamed(written).trimEnd().split("\n")),
-        ),
-      ).toEqual([
-        "started: [main], <seconds>, 1.output",
-        "[main] kept in the file",
-        "[main] also kept in the file",
-        "ended: [main], <seconds>, passed",
-      ]);
-    }),
-  ),
-);
-
 export const lateCalls = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, a console call from a timer a task set, which fires after that task ended, prints as an output: line after its ended: line and stays out of its file",
+  "a console call from a timer a task set, which fires after that task ended, prints as an output: line and stays out of its file",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
         "main.ts": `import { existsSync, writeFileSync } from "node:fs";
 import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
+const hasEarlyEnded = () => signalFileSystem.readdirSync(signalRuns).some((run) => signalFileSystem.readdirSync(\`\${signalRuns}/\${run}\`).some((file) => file.endsWith(".output") && signalFileSystem.readFileSync(\`\${signalRuns}/\${run}/\${file}\`, "utf8").split("\\n").some((line) => line.startsWith("ended: [early], "))));
+const fireAfterEarlyEnded = (fire: () => void) => {
+  const check = () => { if (hasEarlyEnded()) fire(); else setTimeout(check, 20); };
+  setTimeout(check, 20);
+};
 const early = Task.make({ name: "early", run: Effect.sync(() => {
-  setTimeout(() => { console.log("late from early"); writeFileSync("late", ""); }, 300);
+  fireAfterEarlyEnded(() => { console.log("late from early"); writeFileSync("late", ""); });
 }) });
 const waiting = Task.make({ name: "waiting", run: Effect.promise(async () => {
   while (!existsSync("late")) await new Promise((resolve) => setTimeout(resolve, 20));
 }) });
 export default Task.make({ name: "main", run: Task.all([early, waiting], { concurrency: "unbounded" }) });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts", {
-        ...ONE_WORKER,
-        SSHKEDA_TASK_LOG: "debug",
-      });
+      const ran = yield* runTaskProcess(project, "main.ts", ONE_WORKER);
       expect(ran.exitCode, ran.standardError).toBe(0);
-      const lines = linesBetweenTheRunLines(ran.standardError);
-      expect(lines).toContain("output: late from early");
-      expect(lines.indexOf("output: late from early")).toBeGreaterThan(
-        lines.indexOf("ended: [early], <seconds>, passed"),
-      );
+      expect(linesBetweenTheRunLines(ran.standardError)).toContain("output: late from early");
       expect(ran.standardError).not.toContain("[early] late from early");
       expect(yield* readTaskFile(ran.standardError, "early")).toEqual([
         "started: [early], <seconds>, 2.output",
@@ -255,37 +226,40 @@ export default Task.make({ name: "main", run: Task.all([early, waiting], { concu
 const LATE_STATE_LINE_COUNT = 3;
 
 export const lateCallsKeepTheTaskConsoleState = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, a console timer, counter and group a task started carry on in a timer that fires after the task ended, printing as output: lines that stay out of its file",
+  "a console timer, counter and group a task started carry on in a timer that fires after the task ended, printing as output: lines that stay out of its file",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
         "main.ts": `import { existsSync, writeFileSync } from "node:fs";
 import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
+const hasEarlyEnded = () => signalFileSystem.readdirSync(signalRuns).some((run) => signalFileSystem.readdirSync(\`\${signalRuns}/\${run}\`).some((file) => file.endsWith(".output") && signalFileSystem.readFileSync(\`\${signalRuns}/\${run}/\${file}\`, "utf8").split("\\n").some((line) => line.startsWith("ended: [early], "))));
+const fireAfterEarlyEnded = (fire: () => void) => {
+  const check = () => { if (hasEarlyEnded()) fire(); else setTimeout(check, 20); };
+  setTimeout(check, 20);
+};
 const early = Task.make({ name: "early", run: Effect.sync(() => {
   console.time("elapsed");
   console.count("counter");
   console.group("group");
-  setTimeout(() => {
+  fireAfterEarlyEnded(() => {
     console.timeEnd("elapsed");
     console.count("counter");
     console.log("inside the group");
     writeFileSync("late", "");
-  }, 300);
+  });
 }) });
 const waiting = Task.make({ name: "waiting", run: Effect.promise(async () => {
   while (!existsSync("late")) await new Promise((resolve) => setTimeout(resolve, 20));
 }) });
 export default Task.make({ name: "main", run: Task.all([early, waiting], { concurrency: "unbounded" }) });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts", {
-        ...ONE_WORKER,
-        SSHKEDA_TASK_LOG: "debug",
-      });
+      const ran = yield* runTaskProcess(project, "main.ts", ONE_WORKER);
       expect(ran.exitCode, ran.standardError).toBe(0);
-      const lines = linesBetweenTheRunLines(ran.standardError);
-      const endedLine = lines.indexOf("ended: [early], <seconds>, passed");
-      const lateLines = lines.slice(endedLine + 1).filter((line) => line.startsWith("output: "));
+      const lateLines = linesBetweenTheRunLines(ran.standardError).filter((line) =>
+        line.startsWith("output: "),
+      );
       expect(lateLines).toHaveLength(LATE_STATE_LINE_COUNT);
       expect(lateLines[0]).toMatch(/^output: {3}elapsed: [\d.]+ms$/u);
       expect(lateLines.slice(1)).toEqual(["output:   counter: 2", "output:   inside the group"]);

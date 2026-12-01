@@ -3,8 +3,8 @@ import { expect } from "bun:test";
 import { Effect, FileSystem } from "effect";
 
 import { read } from "../shared/access-files.ts";
+import { copyTheTaskPackageInto } from "../shared/copy-the-task-package.ts";
 import { encodeJson } from "../shared/encode-json.ts";
-import { REPOSITORY_DIRECTORY } from "../shared/find-repository-directory.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { readTracedFailures } from "../shared/read-trace-files.ts";
@@ -57,7 +57,6 @@ export const listedByAnotherCopy = makeTest(
   Effect.scoped(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
-      const repository = yield* REPOSITORY_DIRECTORY;
       const project = yield* makeProject({
         "library/package.json": yield* encodeJson({
           name: "library",
@@ -77,9 +76,7 @@ export default Task.make({ name: "main", run: Effect.andThen(runAll([lint]), che
       });
       const secondCopy = `${project.directory}/library/node_modules/@sshkeda/task`;
       yield* fileSystem.makeDirectory(secondCopy, { recursive: true });
-      yield* fileSystem.copy(`${repository}/src`, `${secondCopy}/src`);
-      yield* fileSystem.copyFile(`${repository}/package.json`, `${secondCopy}/package.json`);
-      yield* fileSystem.symlink(`${repository}/node_modules`, `${secondCopy}/node_modules`);
+      yield* copyTheTaskPackageInto(secondCopy);
       const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode).toBe(1);
       expect(ran.standardError).toContain("[lint] linting");
@@ -96,7 +93,6 @@ export default Task.make({ name: "main", run: Effect.andThen(runAll([lint]), che
 const runWithALibraryCopy = (mainFile: string) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    const repository = yield* REPOSITORY_DIRECTORY;
     const project = yield* makeProject({
       "library/package.json": yield* encodeJson({
         name: "library",
@@ -110,9 +106,7 @@ export const other = Task.make({ name: "other", run: Effect.log("other ran") });
     });
     const secondCopy = `${project.directory}/library/node_modules/@sshkeda/task`;
     yield* fileSystem.makeDirectory(secondCopy, { recursive: true });
-    yield* fileSystem.copy(`${repository}/src`, `${secondCopy}/src`);
-    yield* fileSystem.copyFile(`${repository}/package.json`, `${secondCopy}/package.json`);
-    yield* fileSystem.symlink(`${repository}/node_modules`, `${secondCopy}/node_modules`);
+    yield* copyTheTaskPackageInto(secondCopy);
     return yield* runTaskProcess(project, "main.ts");
   });
 

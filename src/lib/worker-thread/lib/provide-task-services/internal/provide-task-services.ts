@@ -16,6 +16,7 @@ import {
 import { RUN_MARKERS_VARIABLE_NAME } from "../../../../../shared/read-environment-config.ts";
 import {
   describeTaskMadeInBody,
+  findDefinitionOf,
   findFileThatMade,
   isMadeByThisCopy,
 } from "../../../../../shared/record-tasks-made.ts";
@@ -87,6 +88,8 @@ export const provideTaskServices =
                     startMessage.taskName,
                     findFileThatMade(dependencyTaskDefinition),
                     describeTaskMadeInBody(dependencyTaskDefinition),
+                    findDefinitionOf(dependencyTaskDefinition),
+                    dependencyTaskDefinition.options.worker === "parent",
                   )
                 : Effect.fail(
                     new TaskMadeByAnotherCopy({

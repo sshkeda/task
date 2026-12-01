@@ -1,10 +1,7 @@
 import { Effect, Exit, Cause, Clock, Option, Path, Tracer } from "effect";
 
 import { makeRootTaskGroup } from "../../../shared/make-root-task-group.ts";
-import {
-  CommandLineFlags,
-  InsideTaskBody,
-} from "../../../shared/mark-task-worker-thread-contexts.ts";
+import { TaskBody } from "../../../shared/mark-task-worker-thread-contexts.ts";
 import { TASK_TRACE_LABEL_PREFIX } from "../../../shared/names-from-package-json.ts";
 import { findTasksMadeWithName, listTasksMadeWithName } from "../../../shared/record-tasks-made.ts";
 import { describeTraceFailure } from "../../../shared/report-cause.ts";
@@ -19,6 +16,7 @@ import { provideTaskServices } from "../lib/provide-task-services/index.ts";
 import type { makeTaskBodyRecord } from "../shared/define-task-body-record.ts";
 import { WorkerState, reportToMainThread } from "../shared/provide-worker-state.ts";
 import {
+  TaskMadeInTwoFiles,
   TaskNotRegisteredInWorker,
   TaskRegisteredAgainInWorker,
 } from "../shared/worker-thread-errors.ts";
@@ -66,6 +64,22 @@ export const runTaskBody = Effect.fn(
         filePath: startMessage.rootTaskFilePath,
       });
     }
+    const madeWithName = listTasksMadeWithName(startMessage.taskName);
+    const expectedFile = startMessage.taskDefinitionFile;
+    const [firstFile, otherFile] = new Set(
+      [expectedFile, ...madeWithName.map((made) => made.definitionFile)].filter(
+        (definitionFile) => definitionFile !== null,
+      ),
+    );
+    const isMadeInTwoFiles = firstFile !== undefined && otherFile !== undefined;
+    if (isMadeInTwoFiles) {
+      const refusal = {
+        location: madeWithName.find((made) => made.definitionFile === otherFile)?.location,
+        definitionFiles: [firstFile, otherFile],
+      } as const;
+      body.refusedAsMadeIn = Option.some(refusal);
+      return yield* new TaskMadeInTwoFiles({ taskName: startMessage.taskName, ...refusal });
+    }
     if (tasksMade.length > 1) {
       return yield* new TaskRegisteredAgainInWorker({
         taskName: startMessage.taskName,
@@ -84,8 +98,7 @@ export const runTaskBody = Effect.fn(
           }),
         ),
         nameConfigKeyNotSet,
-        Effect.provideService(InsideTaskBody, true),
-        Effect.provideService(CommandLineFlags, workerState.flags),
+        Effect.provideService(TaskBody, { flags: workerState.flags }),
         Effect.onExit((bodyExit) =>
           Effect.gen(function* () {
             const endedWithOnlyInterrupts =

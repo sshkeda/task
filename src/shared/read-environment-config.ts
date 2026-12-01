@@ -12,7 +12,6 @@ import {
 import {
   BunVersionUnsupported,
   HomeDirectoryPathMissing,
-  LogLevelInvalid,
   SetupLimitInvalid,
   StateDirectoryPathBlank,
   WorkerCountAboveMaximum,
@@ -62,8 +61,6 @@ const SUPERVISOR_SOCKET_ARGUMENT_PREFIX = `--${packageNameParts.join("-")}-super
 
 const RUN_ARGUMENT_PREFIX = `--${packageNameParts.join("-")}-run=`;
 
-export const LOG_LEVEL_NAMES = ["debug", "info", "error"] as const;
-
 const RunArgument = Schema.fromJsonString(
   Schema.Struct({
     rootTaskName: Schema.String,
@@ -71,7 +68,6 @@ const RunArgument = Schema.fromJsonString(
     checksForgottenTasks: Schema.Boolean,
     flags: Schema.Record(Schema.String, Schema.String),
     scriptFilePath: Schema.String,
-    log: Schema.Literals(LOG_LEVEL_NAMES),
   }),
 );
 
@@ -121,7 +117,7 @@ export const takeRunArgument = Effect.sync(() => {
 const NON_BLANK_TEXT = Schema.String.check(Schema.isPattern(/\S/u));
 
 const readEnvironmentKeepingEmptyValues = () =>
-  ConfigProvider.fromEnv({ preserveEmptyStrings: true });
+  ConfigProvider.fromEnvRecord({ ...process.env }, { preserveEmptyStrings: true });
 
 const taskOwnConfigProvider = readEnvironmentKeepingEmptyValues();
 
@@ -231,26 +227,6 @@ export const readSetupLimit = Effect.fn(function* () {
     });
   }
   return setupLimit.value;
-});
-
-const LOG_LEVEL_VARIABLE_NAME = `${TASK_ENVIRONMENT_VARIABLE_PREFIX}_LOG`;
-
-const decodeLogLevelName = Schema.decodeUnknownOption(Schema.Literals(LOG_LEVEL_NAMES));
-
-export const readLogLevelName = Effect.fn(function* () {
-  const configuredLogLevelName = yield* readEnvironmentVariable(LOG_LEVEL_VARIABLE_NAME);
-  if (Option.isNone(configuredLogLevelName)) {
-    return "info";
-  }
-  const logLevelName = decodeLogLevelName(configuredLogLevelName.value);
-  if (Option.isNone(logLevelName)) {
-    return yield* new LogLevelInvalid({
-      variableName: LOG_LEVEL_VARIABLE_NAME,
-      value: configuredLogLevelName.value,
-      logLevelNames: LOG_LEVEL_NAMES,
-    });
-  }
-  return logLevelName.value;
 });
 
 export const inheritedEnvironment = Effect.sync(() => ({ ...process.env }));

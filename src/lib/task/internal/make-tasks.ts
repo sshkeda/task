@@ -8,6 +8,7 @@ import { findCallingLocation } from "../../../shared/find-user-locations-in-stac
 import { InternalInvariantBroken } from "../../../shared/invariant-errors.ts";
 import { recordDefinitionNotGiven, recordTaskMade } from "../../../shared/record-tasks-made.ts";
 import { resolveTaskOptions } from "../../../shared/resolve-task-options.ts";
+import type { TaskWorker } from "../../../shared/resolve-task-options.ts";
 import { TASK_BODY } from "../../../shared/task-body-key.ts";
 import { TaskDefinitionNotGiven } from "../../../shared/task-errors.ts";
 import type { TaskRequestFailure } from "../../../shared/task-errors.ts";
@@ -135,7 +136,7 @@ export const make = <
   readonly output?: Output;
   readonly timeout?: Duration.Input | undefined;
   readonly cleanup?: Duration.Input | undefined;
-  readonly isolated?: boolean | undefined;
+  readonly worker?: typeof TaskWorker.Type | undefined;
 }): Task<Output extends Schema.Codec<unknown, unknown> ? Output["Type"] : void, Services> => {
   const definitionRead: {
     readonly name: string;
@@ -146,7 +147,7 @@ export const make = <
     readonly output?: Output;
     readonly timeout?: Duration.Input | undefined;
     readonly cleanup?: Duration.Input | undefined;
-    readonly isolated?: boolean | undefined;
+    readonly worker?: typeof TaskWorker.Type | undefined;
   } = definition;
   const given: unknown = definition;
   const isDefinition =
@@ -170,8 +171,11 @@ export const make = <
     recordDefinitionNotGiven(taskWithoutDefinition, givenDescription, location);
     return taskWithoutDefinition;
   }
-  const { name, run, output, isolated, flags, ...definedOptions } = definitionRead;
-  const resolvedOptions = resolveTaskOptions(definedOptions, isolated);
+  const { name, run, output, flags, ...definedOptions } = definitionRead;
+  const isMissedByTheRest = (optionName: string) =>
+    !Object.hasOwn(definedOptions, optionName) && optionName in definition;
+  const missedWorker = isMissedByTheRest("worker") ? { worker: definition.worker } : {};
+  const resolvedOptions = resolveTaskOptions({ ...definedOptions, ...missedWorker });
   const declaredOutput = output === undefined ? NO_TASK_OUTPUT : declareTaskOutput(output);
   if (Effect.isEffect(run)) {
     return new Task(name, run, resolvedOptions, declaredOutput, flags ?? null);

@@ -47,6 +47,19 @@ export const spawnReportedProcess = Effect.fn(function* (
     ChildProcessSpawner.ChildProcessHandle,
     PlatformError.PlatformError
   >();
+  const recordedProcessIdDeferred = Deferred.makeUnsafe<number | null>();
+  const reportExitOnceRecorded = Deferred.await(recordedProcessIdDeferred).pipe(
+    Effect.flatMap((processId) =>
+      processId === null
+        ? Effect.void
+        : workerState.reportToMainThread(
+            TaskEvent.cases.TaskFiberProcessExited.make({
+              taskName: startMessage.taskName,
+              processId,
+            }),
+          ),
+    ),
+  );
   const leaderExitsSeenBeforeRecord = new Map<number, readonly (typeof ProcessIdentity.Type)[]>();
   const onLeaderExited = (
     processId: number,
@@ -97,6 +110,7 @@ export const spawnReportedProcess = Effect.fn(function* (
     startMessage.runDirectoryPath,
     startMessage.cleanup,
     {
+      onNativeExit: reportExitOnceRecorded,
       onLeaderExited,
       killMembersLeftByLeader,
     },
@@ -145,6 +159,12 @@ export const spawnReportedProcess = Effect.fn(function* (
             calledAt,
           }),
         ),
+      ),
+    ),
+    Effect.onExit((recordExit) =>
+      Deferred.succeed(
+        recordedProcessIdDeferred,
+        Exit.isSuccess(recordExit) ? recordExit.value.handle.pid : null,
       ),
     ),
     Effect.tap((spawnedProcess) =>

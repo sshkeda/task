@@ -6,7 +6,8 @@ import {
   formatFailureLines,
 } from "../../../shared/format-error-lines.ts";
 import { holdTaskLogsDuring, makeTaskLogHold } from "../../../shared/hold-task-logs.ts";
-import { printLine } from "../../../shared/print-to-standard-error.ts";
+import { labelLine } from "../../../shared/label-lines.ts";
+import { printLine, queueLineToAwaitItsWrite } from "../../../shared/print-to-standard-error.ts";
 import { reportCause } from "../../../shared/report-cause.ts";
 import {
   failureValuesOfCause,
@@ -35,6 +36,9 @@ export const makeFailureEntry = <FailureValue>(
   failureValue: FailureValue,
   printables: readonly PrintableError[],
 ) => ({ failureValue, printables });
+
+export const formatRunLine = (runDirectoryPath: string) =>
+  labelLine("run", null, `${runDirectoryPath}/`);
 
 const isPropagatedFailure = Schema.is(
   Schema.Union([AwaitedTaskFailed, SettledTasksFailed, UnawaitedTasksFailed, StopRequested]),
@@ -68,6 +72,11 @@ const makeShutdown = Effect.gen(function* () {
   const reportedFailureValues = new Set<unknown>();
   const taskLogHold = makeTaskLogHold();
   const oneStopAnnouncementAtATime = yield* Semaphore.make(1);
+  const isStopping = Effect.map(Ref.get(stage), (current) => !RunStopStage.guards.Running(current));
+  const runDirectory = yield* Ref.make<{
+    readonly path: string;
+    readonly runStartedAtMilliseconds: number;
+  } | null>(null);
   const taskLocationsByName = yield* Ref.make<ReadonlyMap<string, { readonly location: string }>>(
     new Map(),
   );
@@ -100,6 +109,24 @@ const makeShutdown = Effect.gen(function* () {
     taskLogHold,
     holdTaskLogsDuring: holdTaskLogsDuring(taskLogHold),
     holdStopAnnouncementsDuring: oneStopAnnouncementAtATime.withPermits(1),
+    announceRunDirectory: (
+      announced: { readonly path: string; readonly runStartedAtMilliseconds: number },
+      printsRunLine: boolean,
+    ) =>
+      oneStopAnnouncementAtATime
+        .withPermits(1)(
+          Effect.gen(function* () {
+            if (yield* isStopping) {
+              return null;
+            }
+            yield* Ref.set(runDirectory, announced);
+            return printsRunLine
+              ? yield* queueLineToAwaitItsWrite(formatRunLine(announced.path))
+              : null;
+          }),
+        )
+        .pipe(Effect.uninterruptible),
+    runDirectory: Ref.get(runDirectory),
     recordTaskFailure: (
       taskName: string,
       cause: Cause.Cause<typeof RunFailure.Type>,
@@ -165,6 +192,11 @@ const makeShutdown = Effect.gen(function* () {
       move(RunStopEvent.cases.Fail.make({ failure })).pipe(
         Effect.map((action) => action === "reportFailure"),
       ),
+    recordFirstFailureBeforeWaking: (failure: typeof RunFailure.Type) =>
+      Ref.update(
+        stage,
+        (current) => moveRunStopStage(current, RunStopEvent.cases.Fail.make({ failure }))[0],
+      ),
     requestStop: (signal: (typeof STOP_REASONS)[number]) =>
       move(RunStopEvent.cases.Signal.make({ signal })).pipe(
         Effect.map((action) => action === "announceStop"),
@@ -172,7 +204,7 @@ const makeShutdown = Effect.gen(function* () {
     forceStop: (failure: typeof RunFailure.Type) =>
       Effect.asVoid(move(RunStopEvent.cases.Force.make({ failure }))),
     begin: Effect.asVoid(move(RunStopEvent.cases.BeginEnding.make({}))),
-    isStopping: Effect.map(Ref.get(stage), (current) => !RunStopStage.guards.Running(current)),
+    isStopping,
     hasFailed: Effect.map(Ref.get(stage), (current) => findFirstFailure(current) !== null),
     awaitFailure,
     awaitForcedStop: Deferred.await(forced),

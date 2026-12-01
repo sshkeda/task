@@ -29,6 +29,7 @@ const ownedTaskSpans = new WeakMap<
   {
     failure: { readonly errorType: string; readonly message: string } | null;
     hasEnded: boolean;
+    isDiscarded: boolean;
   }
 >();
 
@@ -63,7 +64,7 @@ export const startTaskSpan = (
       root: options.parent === null,
       sampled: true,
     });
-    ownedTaskSpans.set(span, { failure: null, hasEnded: false });
+    ownedTaskSpans.set(span, { failure: null, hasEnded: false, isDiscarded: false });
     span.attribute(TASK_SPAN_ROLE_ATTRIBUTE, role);
     for (const [key, value] of Object.entries(options.attributes ?? {})) {
       span.attribute(key, value);
@@ -92,6 +93,17 @@ export const endTaskSpan = (span: Tracer.Span, exit: Exit.Exit<unknown, unknown>
       announcements.ended(span);
     });
   });
+
+export const discardTaskSpan = (span: Tracer.Span) => {
+  const owned = ownedTaskSpans.get(span);
+  const isOwnedAndOpen = owned !== undefined && !owned.hasEnded;
+  if (!isOwnedAndOpen) {
+    return;
+  }
+  owned.hasEnded = true;
+  owned.isDiscarded = true;
+  span.end(span.status.startTime, Exit.void);
+};
 
 export const withTaskSpan =
   (

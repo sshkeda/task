@@ -9,9 +9,9 @@ import {
   TaskCleanupNotStarted,
   TaskCleanupTimedOut,
 } from "../../../shared/main-thread-errors.ts";
-import { ProcessGroups } from "../../../shared/provide-process-groups.ts";
+import type { ProcessGroups } from "../../../shared/provide-process-groups.ts";
 import { StopState } from "../../../shared/provide-stop-state.ts";
-import { WorkerPool } from "../../../shared/provide-worker-pool.ts";
+import type { WorkerPool } from "../../../shared/provide-worker-pool.ts";
 import { isUnfinishedOnWorker } from "./define-task-run-state.ts";
 import type { makeTaskRun, makeTaskRunsState } from "./define-task-run-state.ts";
 import { isOnWorker } from "./define-task-run-status.ts";
@@ -42,14 +42,17 @@ const findCleanupDuration = (
     Effect.map((discoveredTask) => discoveredTask.cleanupDuration),
   );
 
-export const interruptDependencyRequests = (taskRun: ReturnType<typeof makeTaskRun>) =>
-  WorkerPool.use((workerPool) => {
+export const interruptDependencyRequests = (
+  taskRun: ReturnType<typeof makeTaskRun>,
+  workers: Pick<WorkerPool["Service"], "answerDependencyRequest">,
+) =>
+  Effect.suspend(() => {
     const dependencyRequestIds = [...taskRun.dependencyRequestIdsAwaitingAnswer];
     taskRun.dependencyRequestIdsAwaitingAnswer.clear();
     return Effect.forEach(
       dependencyRequestIds,
       (dependencyRequestId) =>
-        workerPool.answerDependencyRequest(dependencyRequestId, Exit.interrupt()),
+        workers.answerDependencyRequest(dependencyRequestId, Exit.interrupt()),
       { discard: true },
     );
   });
@@ -70,8 +73,8 @@ const watchWorkerOfCleanupPastItsLimit = Effect.fn(function* (
   taskName: string,
   workerId: number,
   cleanupDuration: Duration.Duration,
+  workerPool: Pick<WorkerPool["Service"], "awaitAnswer" | "requestWorkerTermination">,
 ) {
-  const workerPool = yield* WorkerPool;
   const taskRun = yield* Effect.fromNullishOr(taskRunsState.runsByTaskName.get(taskName)).pipe(
     dieOnInvariantFailure("task lifecycle", "a task whose cleanup is watched was started"),
   );
@@ -128,8 +131,17 @@ export const stopTask = Effect.fn(function* (
   watchUntilStopsEnd: <Services>(
     watch: Effect.Effect<void, never, Services>,
   ) => Effect.Effect<void, never, Services>,
+  {
+    workers: workerPool,
+    processes: processGroups,
+  }: {
+    readonly workers: Pick<
+      WorkerPool["Service"],
+      "answerDependencyRequest" | "awaitAnswer" | "requestWorkerTermination" | "stopTaskFiber"
+    >;
+    readonly processes: Pick<ProcessGroups["Service"], "killForTask">;
+  },
 ) {
-  const processGroups = yield* ProcessGroups;
   const discoveredTask = taskRunsState.discoveredTasksByName.get(taskName);
   const taskRun = taskRunsState.runsByTaskName.get(taskName);
   const isTaskNotStarted = discoveredTask === undefined || taskRun === undefined;
@@ -142,7 +154,6 @@ export const stopTask = Effect.fn(function* (
   }
   const workerId = status.workerId;
 
-  const workerPool = yield* WorkerPool;
   const cleanupDuration = discoveredTask.cleanupDuration;
   const cleanupMilliseconds = Duration.toMillis(cleanupDuration);
   const notAnsweredReason = `because it did not answer the stop of ${nameTask(taskName)} within ${Duration.format(cleanupDuration)}`;
@@ -157,7 +168,13 @@ export const stopTask = Effect.fn(function* (
         Effect.andThen(failCleanup(taskRunsState, failure)),
       );
   const watchWorker = watchUntilStopsEnd(
-    watchWorkerOfCleanupPastItsLimit(taskRunsState, taskName, workerId, cleanupDuration),
+    watchWorkerOfCleanupPastItsLimit(
+      taskRunsState,
+      taskName,
+      workerId,
+      cleanupDuration,
+      workerPool,
+    ),
   );
   const act = (action: ReturnType<typeof moveTaskStopStage>[1]) =>
     ({
@@ -184,7 +201,7 @@ export const stopTask = Effect.fn(function* (
           Effect.andThen(watchWorker),
         ),
       watch: watchWorker,
-      interruptRequests: interruptDependencyRequests(taskRun),
+      interruptRequests: interruptDependencyRequests(taskRun, workerPool),
     })[action];
   const nowMilliseconds = yield* Clock.currentTimeMillis;
   const [stage, requestAction] = yield* taskRun.stop.move(

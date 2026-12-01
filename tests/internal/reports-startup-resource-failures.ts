@@ -1,11 +1,7 @@
 import { expect } from "bun:test";
 
-import { Task } from "@sshkeda/task";
 import { Effect } from "effect";
-import { SocketServer } from "effect/socket";
 
-import { supervisorSocketNotListening } from "../../src/lib/supervise-the-run/internal/supervise-run.ts";
-import { describeCauseMessage } from "../../src/shared/report-errors.ts";
 import { exists } from "../shared/access-files.ts";
 import { findMisprintedErrorLines } from "../shared/find-misprinted-error-lines.ts";
 import { makeProject } from "../shared/make-projects.ts";
@@ -72,51 +68,48 @@ export default Task.make({ name: "main", run: Effect.log("body ran") });`,
 
 const SOCKET_PATH = "/tmp/sshkeda_task-supervisor-test/supervisor.sock";
 
-const listenError = (message: string) =>
-  Object.assign(new Error(message), { code: "EPERM", errno: 1, syscall: "listen" });
+const errorLinesOfFailure = (failure: string) =>
+  Effect.gen(function* () {
+    const project = yield* makeProject({
+      "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", run: Effect.fail(${failure}) });`,
+    });
+    const ran = yield* runTaskProcess(project, "main.ts");
+    expect(ran.exitCode, ran.standardError).toBe(1);
+    return ran.standardError
+      .split("\n")
+      .filter((line) => line.startsWith("error: ") || line.startsWith("recap: "))
+      .filter((line) => !line.startsWith("error: [main] its output is in "));
+  });
 
-const supervisorSocketMessage = (message: string) =>
-  supervisorSocketNotListening(
-    new SocketServer.SocketServerError({
-      reason: new SocketServer.SocketServerOpenError({ cause: listenError(message) }),
+export const locatedSystemError = makeTest(
+  "a system error that names its file keeps both the file and its error code",
+  Effect.scoped(
+    Effect.gen(function* () {
+      expect(
+        yield* errorLinesOfFailure(
+          `{ filePath: "${SOCKET_PATH}", message: "permission denied", code: "EPERM", errno: 1, syscall: "open" }`,
+        ),
+      ).toEqual([
+        `error: [main] main.ts:3:21: UntaggedFailure: ${SOCKET_PATH} permission denied (EPERM)`,
+        `recap: [main] 1.output | main.ts:3:21: UntaggedFailure: ${SOCKET_PATH} permission denied (EPERM)`,
+      ]);
     }),
-  ).message;
+  ),
+);
 
-export const supervisorSocket = Task.make({
-  name: "a supervisor socket that cannot listen names the listen failure and its error code",
-  run: Effect.sync(() => {
-    expect(supervisorSocketMessage(`Failed to listen at ${SOCKET_PATH}`)).toBe(
-      `Failed to listen at ${SOCKET_PATH} (EPERM)\ncould not open the socket the run reports to its supervisor on`,
-    );
-    expect(supervisorSocketMessage(`listen EPERM: operation not permitted ${SOCKET_PATH}`)).toBe(
-      `listen EPERM: operation not permitted ${SOCKET_PATH} (EPERM)\ncould not open the socket the run reports to its supervisor on`,
-    );
-  }),
-});
-
-export const locatedSystemError = Task.make({
-  name: "a system error that names its file keeps both the file and its error code",
-  run: Effect.sync(() => {
-    expect(
-      describeCauseMessage({
-        filePath: SOCKET_PATH,
-        message: "permission denied",
-        code: "EPERM",
-        errno: 1,
-        syscall: "open",
-      }),
-    ).toBe(`${SOCKET_PATH} permission denied (EPERM)`);
-  }),
-});
-
-export const applicationErrorCode = Task.make({
-  name: "an error code from the task's own error is not printed as a system error code",
-  run: Effect.sync(() => {
-    expect(describeCauseMessage({ code: "EXPIRED", message: "session ended" })).toBe(
-      "session ended",
-    );
-  }),
-});
+export const applicationErrorCode = makeTest(
+  "an error code from the task's own error is not printed as a system error code",
+  Effect.scoped(
+    Effect.gen(function* () {
+      expect(yield* errorLinesOfFailure(`{ code: "EXPIRED", message: "session ended" }`)).toEqual([
+        "error: [main] main.ts:3:21: UntaggedFailure: session ended",
+        "recap: [main] 1.output | main.ts:3:21: UntaggedFailure: session ended",
+      ]);
+    }),
+  ),
+);
 
 export const packageSearch = makeTest(
   "a package manifest symlink loop fails the package search with its path and cause",
@@ -143,6 +136,32 @@ export default Task.make({ name: "main", run: Effect.log("body ran") });`,
       expect(findMisprintedErrorLines(failedRun.standardError)).toEqual([]);
       expect(failedRun.standardError).not.toContain("body ran");
       expect(failedRun.standardError).not.toContain("PlatformError");
+    }),
+  ),
+);
+
+export const supervisorSocketDirectoryMissing = makeTest(
+  "a run whose TMPDIR does not exist cannot open the socket it reports to its supervisor on, so it prints the OS error with its code and that context and exits 1 before any body starts",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", run: Effect.log("body ran") });`,
+      });
+      const missingDirectory = `${project.directory}/missing-temporary-directory`;
+      const failedRun = yield* runTaskProcess(project, "main.ts", { TMPDIR: missingDirectory });
+      expect(failedRun.exitCode).toBe(1);
+      const [errorLine, contextLine, ...linesAfterIt] = failedRun.standardError.split("\n");
+      expect(errorLine).toStartWith(
+        `error: Error: ENOENT: no such file or directory, mkdtemp '${missingDirectory}/`,
+      );
+      expect(errorLine).toEndWith("' (ENOENT)");
+      expect(contextLine).toBe(
+        "error: could not open the socket the run reports to its supervisor on",
+      );
+      expect(linesAfterIt).toEqual([]);
+      expect(findMisprintedErrorLines(failedRun.standardError)).toEqual([]);
     }),
   ),
 );

@@ -1,19 +1,26 @@
 import { expect } from "bun:test";
 
-import { Duration, Effect, FileSystem, Pull, Queue, Ref } from "effect";
+import { Effect, FileSystem, Pull, Queue, Ref } from "effect";
 import type { Cause } from "effect";
 
-import { runInTerminal, TerminalCommandEnded } from "../../src/shared/run-in-terminal.ts";
+import {
+  AWAIT_SIGNALS_SOURCE,
+  taskAwaitingFileSource,
+} from "../shared/await-signals-in-fixtures.ts";
 import { countOccurrences } from "../shared/count-occurrences.ts";
 import { EXIT_CODE_AFTER_SIGINT } from "../shared/exit-codes-after-stop-signals.ts";
 import { expectOneOfTheOrders } from "../shared/expect-one-of-the-orders.ts";
 import { failureAsValue } from "../shared/failure-as-value.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import type { makeProjectUsingTaskFrom } from "../shared/make-projects.ts";
-import { makeTemporaryDirectory } from "../shared/make-temporary-directories.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { withRunLinePathNamed, withSecondsNamed } from "../shared/name-output-files.ts";
-import { makeTaskProcessEnvironment, runTaskProcess } from "../shared/run-task-processes.ts";
+import {
+  makeTaskProcessEnvironment,
+  runTaskProcess,
+  startTaskProcess,
+} from "../shared/run-task-processes.ts";
+import { linesBetweenTheRunLines } from "../shared/split-run-lines.ts";
 import { startTerminalCommand } from "../shared/start-terminal-commands.ts";
 import { NeverPrinted } from "../shared/test-errors.ts";
 import { typeCheckSource } from "../shared/type-check-source.ts";
@@ -597,23 +604,43 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
   ),
 );
 
+const KILLED_BY_ITSELF = `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+const killedByItself = (when: string) =>
+  Task.exec("/bin/sh", ["-c", "kill -INT $$"], { stdio: "inherit" }).pipe(
+    Effect.catchTag("CommandFailed", (failed) =>
+      Effect.log(\`\${when} caught \${failed._tag} \${failed.signal} \${failed.stdio}\`),
+    ),
+  );
+export default Task.make({
+  name: "main",
+  cleanup: "1 minute",
+  run: Effect.gen(function* () {
+    yield* Effect.addFinalizer(() => killedByItself("stopping"));
+    yield* killedByItself("running");
+    yield* Effect.log("waiting for a stop");
+    yield* Effect.never;
+  }),
+});`;
+
 export const terminalCommandSignalNotReceivedByTheRun = makeTest(
   "a terminal command killed by a stop signal this process did not receive ends as signaled at once, even while a run stop is under way",
   Effect.scoped(
     Effect.gen(function* () {
-      const directory = yield* makeTemporaryDirectory();
-      const ended = yield* runInTerminal(
-        Effect.void,
-        null,
-      )({
-        id: "killed-by-itself",
-        command: "/bin/sh",
-        args: ["-c", "kill -INT $$"],
-        env: {},
-        cwd: directory,
-        cleanup: Duration.seconds(1),
-      });
-      expect(ended).toEqual(TerminalCommandEnded.cases.Signaled.make({ signal: "SIGINT" }));
+      const project = yield* makeProject({ "main.ts": KILLED_BY_ITSELF });
+      const started = yield* startTaskProcess(project, "main.ts");
+      yield* started.waitForLine("[main] waiting for a stop");
+      yield* started.sendSignal("INT");
+      const ran = yield* started.waitForExit;
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "[main] running caught CommandFailed SIGINT inherit",
+        "[main] waiting for a stop",
+        "stopping: press ctrl-c again to force",
+        "[main] stopping caught CommandFailed SIGINT inherit",
+        "ended: [main], <seconds>, stopped",
+        "stopped: [main] (1 of 1 task), <seconds>",
+      ]);
+      expect(ran.exitCode).toBe(EXIT_CODE_AFTER_SIGINT);
     }),
   ),
   "10 seconds",
@@ -649,19 +676,21 @@ export const timedOutTerminalCommandIsNamed = makeTest(
       const project = yield* makeProject({
         "main.ts": `import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
+${taskAwaitingFileSource("commandStarted", "command-started")}
 export default Task.make({
   name: "main",
   timeout: "1 second",
-  run: Effect.asVoid(Task.exec("sleep", ["30"], { stdio: "inherit" })),
+  run: Effect.all([commandStarted, Task.exec("sh", ["-c", ": > command-started; exec sleep 30"], { stdio: "inherit" })], { concurrency: "unbounded", discard: true }),
 });`,
       });
       const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode, ran.standardError).toBe(1);
       expect(ran.standardError).toMatch(
-        /^error: \[main\] sleep was still running, called at main\.ts:6:\d+, for [\d.]+s$/mu,
+        /^error: \[main\] sh was still running, called at main\.ts:29:\d+, for [\d.]+s$/mu,
       );
       expect(ran.standardError).toMatch(
-        /^recap: \[main\] sleep was still running, called at main\.ts:6:\d+, for [\d.]+s$/mu,
+        /^recap: \[main\] sh was still running, called at main\.ts:29:\d+, for [\d.]+s$/mu,
       );
       expect(ran.standardError).not.toContain("no command was running");
     }),

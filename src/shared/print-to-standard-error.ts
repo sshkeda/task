@@ -32,8 +32,6 @@ export const standardErrorWriteFailedDeferred = Deferred.makeUnsafe<StandardErro
 
 export const standardErrorClosedDeferred = Deferred.makeUnsafe<"pipe" | "terminal">();
 
-export const LINE_ORIGINS = ["runner", "task", "progress", "status"] as const;
-
 const lastStandardErrorWriteRef = Ref.makeUnsafe({
   atMilliseconds: 0,
   isLineOpen: false,
@@ -56,7 +54,7 @@ export const recordStandardErrorWrite = (atMilliseconds: number, isLineOpen: boo
   }).pipe(Effect.flatMap(({ nextWrite }) => Deferred.done(nextWrite, Exit.void)));
 
 export const makeStandardErrorLine = (
-  origin: (typeof LINE_ORIGINS)[number],
+  origin: "printed" | "progress" | "status",
   output: typeof OutputToJoin.Type,
   onWritten: Effect.Effect<void> = Effect.void,
 ) => ({ origin, output, onWritten });
@@ -72,7 +70,7 @@ export const printedLinesToTheMainThreadDeferred =
 export const taskLinesPrinterDeferred =
   Deferred.makeUnsafe<(taskName: string, text: string) => Effect.Effect<void>>();
 
-export const offerLines = (origin: (typeof LINE_ORIGINS)[number], text: string) =>
+export const offerLines = (origin: Parameters<typeof makeStandardErrorLine>[0], text: string) =>
   Deferred.await(standardErrorLinesDeferred).pipe(
     Effect.flatMap((lines) =>
       Queue.offer(lines, makeStandardErrorLine(origin, OutputToJoin.cases.Line.make({ text }))),
@@ -80,7 +78,10 @@ export const offerLines = (origin: (typeof LINE_ORIGINS)[number], text: string) 
     Effect.asVoid,
   );
 
-export const offerLineList = (origin: (typeof LINE_ORIGINS)[number], texts: readonly string[]) =>
+export const offerLineList = (
+  origin: Parameters<typeof makeStandardErrorLine>[0],
+  texts: readonly string[],
+) =>
   Deferred.await(standardErrorLinesDeferred).pipe(
     Effect.flatMap((lines) =>
       Queue.offerAll(
@@ -97,10 +98,7 @@ export const offerOutputPiece = (
 ) =>
   Deferred.await(standardErrorLinesDeferred).pipe(
     Effect.flatMap((lines) =>
-      Queue.offer(
-        lines,
-        makeStandardErrorLine(output.taskName === null ? "runner" : "task", output, onWritten),
-      ),
+      Queue.offer(lines, makeStandardErrorLine("printed", output, onWritten)),
     ),
     Effect.asVoid,
   );
@@ -115,7 +113,7 @@ export const offerOutputPieces = (
         lines,
         outputs.map((output, index) =>
           makeStandardErrorLine(
-            output.taskName === null ? "runner" : "task",
+            "printed",
             output,
             index === outputs.length - 1 ? onWritten : Effect.void,
           ),
@@ -132,7 +130,7 @@ const printLineAboutTaskOnTheMainThread = (taskName: string, text: string) =>
         ? Deferred.await(taskLinesPrinterDeferred).pipe(
             Effect.flatMap((printTaskLines) => printTaskLines(taskName, text)),
           )
-        : offerLines("runner", text),
+        : offerLines("printed", text),
     ),
   );
 
@@ -143,7 +141,7 @@ export const printLineAboutTask = (taskName: string | null, text: string) => {
     );
   }
   return taskName === null
-    ? offerLines("runner", text)
+    ? offerLines("printed", text)
     : printLineAboutTaskOnTheMainThread(taskName, text);
 };
 
@@ -156,7 +154,7 @@ export const queueLineToAwaitItsWrite = (text: string) =>
     yield* Queue.offer(
       lines,
       makeStandardErrorLine(
-        "runner",
+        "printed",
         OutputToJoin.cases.Line.make({ text }),
         Deferred.done(written, Exit.void),
       ),

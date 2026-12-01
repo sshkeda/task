@@ -6,6 +6,7 @@ import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { readProjectRunsDirectory, readTraces } from "../shared/read-trace-files.ts";
 import { runTaskProcess } from "../shared/run-task-processes.ts";
+import { linesBetweenTheRunLines } from "../shared/split-run-lines.ts";
 
 export const exited = makeTest(
   "a worker that exits on its own fails the run",
@@ -21,6 +22,28 @@ export default Task.make({ name: "quit", run: Effect.sync(() => process.exit(7))
       expect(ran.standardError).toMatch(
         /^run: \S+\/\nerror: \[quit\] main\.ts:3:21: WorkerExited: its worker exited on its own with code 7\nerror: \[quit\] its output is in \S+\/1\.output\nended: \[quit\], [\d.]+s, failed\nrecap: \[quit\] 1\.output \| main\.ts:3:21: WorkerExited: its worker exited on its own with code 7\nfailed: \[quit\] \(1 of 1 task\), [\d.]+s\nrun: \S+\/$/u,
       );
+    }),
+  ),
+);
+
+export const exitedWithCodeZero = makeTest(
+  "a worker that exits on its own with code 0 still fails the run",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "quit", run: Effect.sync(() => process.exit(0)) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "error: [quit] main.ts:3:21: WorkerExited: its worker exited on its own with code 0",
+        "error: [quit] its output is in <run folder>/1.output",
+        "ended: [quit], <seconds>, failed",
+        "recap: [quit] 1.output | main.ts:3:21: WorkerExited: its worker exited on its own with code 0",
+        "failed: [quit] (1 of 1 task), <seconds>",
+      ]);
     }),
   ),
 );

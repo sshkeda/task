@@ -2,25 +2,19 @@ import { expect } from "bun:test";
 
 import { Effect, FileSystem } from "effect";
 
-import { edit, read, write } from "../shared/access-files.ts";
+import { exists, read, write } from "../shared/access-files.ts";
 import { EXIT_CODE_AFTER_SIGINT } from "../shared/exit-codes-after-stop-signals.ts";
 import { expectOneOfTheOrders } from "../shared/expect-one-of-the-orders.ts";
-import { REPOSITORY_DIRECTORY } from "../shared/find-repository-directory.ts";
-import { makeProject, makeProjectUsingTaskFrom } from "../shared/make-projects.ts";
-import { makeScratchDirectory } from "../shared/make-temporary-directories.ts";
+import { findKilledProcesses } from "../shared/find-killed-processes.ts";
+import { findTaskFileName } from "../shared/find-task-file-names.ts";
+import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { findRunDirectoryPath, withSecondsNamed } from "../shared/name-output-files.ts";
 import { readAttribute, readProjectRunsDirectory, readTraces } from "../shared/read-trace-files.ts";
 import { runTaskProcess, startTaskProcess } from "../shared/run-task-processes.ts";
 import { linesBetweenTheRunLines } from "../shared/split-run-lines.ts";
-import { startTaskProcessWithPipes } from "../shared/start-task-process-with-pipes.ts";
-import { withoutStackFrames } from "../shared/without-stack-frames.ts";
 
 const COMMAND_EXIT_CODE = 3;
-
-const ERROR_LOG_LEVEL = { SSHKEDA_TASK_LOG: "error" } as const;
-
-const DEBUG_LOG_LEVEL = { SSHKEDA_TASK_LOG: "debug" } as const;
 
 const STARTED_LINE_FILE_NAME = /^started: .*, (?<fileName>\d+\.output)$/u;
 
@@ -34,20 +28,6 @@ const linesOf = (standardError: string) => withSecondsNamed(standardError).split
 
 const startedAndEndedLinesOf = (standardError: string) =>
   linesOf(standardError).filter((line) => STARTED_OR_ENDED_LINE.test(line));
-
-const namesWithLabels = (standardError: string, labels: readonly string[]) =>
-  standardError
-    .split("\n")
-    .map((line) => TASK_NAME_AFTER_LABEL.exec(line)?.groups)
-    .filter((groups) => groups !== undefined && labels.includes(groups["label"] ?? ""))
-    .map((groups) => groups?.["name"] ?? "")
-    .toSorted();
-
-const expectEveryStartToEnd = (standardError: string) => {
-  expect(namesWithLabels(standardError, ["ended", "closed"]), standardError).toEqual(
-    namesWithLabels(standardError, ["started"]),
-  );
-};
 
 const ENDED_LINE = /^ended: \[(?<name>[^\]]+)\], \d+\.\d+s, (?<state>\w+)$/u;
 
@@ -67,7 +47,7 @@ const expectEachEndedLineToSayItsTaskState = (
         trace?.findTaskSpan("task", name)?.attributes ?? [],
         "sshkeda_task.state",
       );
-      expect(state, name).toBe(spanState === "cancelled" ? "stopped" : String(spanState));
+      expect(state, name).toBe(String(spanState));
     }
   });
 
@@ -84,7 +64,7 @@ const lastIndexOfLineStarting = (standardError: string, prefix: string) => {
 };
 
 export const startedBeforeAndEndedAfterTheTaskLines = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, a task's started line prints before its first line and its ended line after its last, each with the seconds since the run began, and both open and close its file",
+  "a task's file opens with its started line before its first line and closes with its ended line after its last, each with the seconds since the run began, while the terminal prints neither for a task that passed",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -97,21 +77,13 @@ const build = Task.make({ name: "build", run: Effect.gen(function* () {
 }) });
 export default Task.make({ name: "main", run: build });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts", DEBUG_LOG_LEVEL);
+      const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode, ran.standardError).toBe(0);
-      expect(startedAndEndedLinesOf(ran.standardError)).toEqual([
-        "started: [main], <seconds>, 1.output",
-        "started: [build], <seconds>, 2.output",
-        "ended: [build], <seconds>, passed",
-        "ended: [main], <seconds>, passed",
-      ]);
-      expect(indexOfLine(ran.standardError, "started: [build], <seconds>, 2.output")).toBeLessThan(
-        indexOfLine(ran.standardError, "[build] first"),
-      );
-      expect(indexOfLine(ran.standardError, "[build] last")).toBeLessThan(
-        indexOfLine(ran.standardError, "ended: [build], <seconds>, passed"),
-      );
+      expect(startedAndEndedLinesOf(ran.standardError)).toEqual([]);
       const runDirectoryPath = findRunDirectoryPath(ran.standardError);
+      expect(withSecondsNamed(yield* read(`${runDirectoryPath}/1.output`))).toBe(
+        ["started: [main], <seconds>, 1.output", "ended: [main], <seconds>, passed", ""].join("\n"),
+      );
       expect(withSecondsNamed(yield* read(`${runDirectoryPath}/2.output`))).toBe(
         [
           "started: [build], <seconds>, 2.output",
@@ -122,47 +94,6 @@ export default Task.make({ name: "main", run: build });`,
           "",
         ].join("\n"),
       );
-    }),
-  ),
-);
-
-export const everyStartedTaskEnds = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, when one of two tasks fails, each of the three tasks prints one ended line, the failed task's after its error and the awaiting task's after that error, all before the summary",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "main.ts": `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-const lint = Task.make({ name: "lint", run: Effect.void });
-const e2e = Task.make({ name: "e2e", run: Task.exec("cat", ["release-e2e"]).pipe(Effect.andThen(Effect.fail(new Error("expected 200, got 500")))) });
-export default Task.make({ name: "ci", run: Task.allSettled([lint, e2e]) });`,
-      });
-      const started = yield* startTaskProcessWithPipes(project, ["release-e2e"], DEBUG_LOG_LEVEL);
-      yield* started.releaseAfter(["ended: [lint]"], "release-e2e");
-      const ran = yield* started.waitForExit;
-      expect(ran.exitCode, ran.standardError).toBe(1);
-      const beforeTheEnds = [
-        "started: [ci], <seconds>, 1.output",
-        "started: [lint], <seconds>, 2.output",
-        "started: [e2e], <seconds>, 3.output",
-        "ended: [lint], <seconds>, passed",
-        "error: [e2e] main.ts:4:113: Error: expected 200, got 500",
-      ];
-      const e2eEnd = [
-        "error: [e2e] its output is in <run folder>/3.output",
-        "ended: [e2e], <seconds>, failed",
-      ];
-      const ciEnd = ["ended: [ci], <seconds>, failed"];
-      const afterTheEnds = [
-        "recap: [e2e] 3.output | main.ts:4:113: Error: expected 200, got 500",
-        "failed: [e2e] (1 of 3 tasks), <seconds>",
-      ];
-      expectOneOfTheOrders(linesBetweenTheRunLines(ran.standardError), [
-        [...beforeTheEnds, ...e2eEnd, ...ciEnd, ...afterTheEnds],
-        [...beforeTheEnds, ...ciEnd, ...e2eEnd, ...afterTheEnds],
-      ]);
-      expectEveryStartToEnd(ran.standardError);
-      yield* expectEachEndedLineToSayItsTaskState(project, ran);
     }),
   ),
 );
@@ -304,8 +235,273 @@ export default Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(fun
   ),
 );
 
+export const timedOutTaskWithCommandWhoseUsageFailed = makeTest(
+  "a task that times out after a command exited but its resource usage could not be read says that no command was running",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Cause, Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(function* () {
+  const originalSpawn = Bun.spawn;
+  Bun.spawn = (...args) => new Proxy(originalSpawn(...args), {
+    get: (target, property) => {
+      if (property === "resourceUsage") {
+        return () => { throw new Error("usage unreadable"); };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  yield* Task.exec("sh", ["-c", "exit 0"]).pipe(
+    Effect.catchCause((cause) => Effect.log(\`caught \${String(Cause.squash(cause)).split("\\n")[0]}\`)),
+    Effect.ensuring(Effect.sync(() => { Bun.spawn = originalSpawn; })),
+  );
+  yield* Effect.never;
+}) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "[e2e] caught PlatformError: Unknown: ChildProcess.resourceUsage (sh): Error: usage unreadable",
+        "error: [e2e] main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "error: [e2e] no command was running",
+        "error: [e2e] its output is in <run folder>/1.output",
+        "ended: [e2e], <seconds>, failed",
+        "recap: [e2e] 1.output | main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "recap: [e2e] no command was running",
+        "failed: [e2e] (1 of 1 task), <seconds>",
+      ]);
+    }),
+  ),
+);
+
+export const timedOutTaskWithCommandWhoseGroupListingFailed = makeTest(
+  "a task that times out after a command exited but its process group could not be listed says that no command was running",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Cause, Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(function* () {
+  const originalKill = process.kill;
+  process.kill = (processId, signal) => {
+    if (processId < 0 && signal === 0) {
+      throw Object.assign(new Error("group unlistable"), { code: "EIO" });
+    }
+    return originalKill(processId, signal);
+  };
+  yield* Task.exec("sh", ["-c", "exit 0"]).pipe(
+    Effect.catchCause((cause) => Effect.log(\`caught \${String(Cause.squash(cause)).split("\\n")[0]}\`)),
+    Effect.ensuring(Effect.sync(() => { process.kill = originalKill; })),
+  );
+  yield* Effect.never;
+}) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "[e2e] caught PlatformError: Unknown: ChildProcess.exited (sh): group unlistable",
+        "error: [e2e] main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "error: [e2e] no command was running",
+        "error: [e2e] its output is in <run folder>/1.output",
+        "ended: [e2e], <seconds>, failed",
+        "recap: [e2e] 1.output | main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "recap: [e2e] no command was running",
+        "failed: [e2e] (1 of 1 task), <seconds>",
+      ]);
+    }),
+  ),
+);
+
+export const timedOutTaskWithCommandWhoseGroupProbeHangs = makeTest(
+  "a task that times out while Task is still probing the process group of a command that exited after Task recorded it names the command started after it as still running but not the one that exited",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import * as fs from "node:fs";
+import { Effect, Stream } from "effect";
+import { ChildProcess } from "effect/process";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "e2e", timeout: "1 second", run: Effect.scoped(Effect.gen(function* () {
+  const originalKill = process.kill;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  process.kill = (processId, signal) => {
+    if (processId < 0 && signal === 0) {
+      fs.writeFileSync(\`\${import.meta.dir}/probed\`, "");
+    }
+    while (processId < 0 && signal === 0 && !fs.existsSync(\`\${import.meta.dir}/release\`)) {
+      Atomics.wait(pause, 0, 0, 10);
+    }
+    return originalKill(processId, signal);
+  };
+  yield* Effect.addFinalizer(() => Effect.sync(() => { process.kill = originalKill; }));
+  const exiting = yield* ChildProcess.make("sh", ["-c", "read line"], { stdout: "ignore", stderr: "ignore" });
+  yield* ChildProcess.make("sleep", ["30"], { stdout: "ignore", stderr: "ignore" });
+  yield* Stream.run(Stream.make(new TextEncoder().encode("go\\n")), exiting.stdin);
+  yield* Effect.never;
+})) });`,
+      });
+      const started = yield* startTaskProcess(project, "main.ts");
+      yield* started.waitForLine("error: [e2e] main.ts:5:21: TaskTimedOut: timed out after 1s");
+      expect(yield* exists(`${project.directory}/probed`)).toBe(true);
+      yield* write(`${project.directory}/release`, "");
+      const ran = yield* started.waitForExit;
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(
+        linesBetweenTheRunLines(ran.standardError).filter((line) => !line.startsWith("killed: ")),
+      ).toEqual([
+        "error: [e2e] main.ts:5:21: TaskTimedOut: timed out after 1s",
+        "error: [e2e] sleep was still running, for <seconds>",
+        "error: [e2e] its output is in <run folder>/1.output",
+        "ended: [e2e], <seconds>, failed",
+        "recap: [e2e] 1.output | main.ts:5:21: TaskTimedOut: timed out after 1s",
+        "recap: [e2e] sleep was still running, for <seconds>",
+        "failed: [e2e] (1 of 1 task), <seconds>",
+      ]);
+    }),
+  ),
+);
+
+export const timedOutTaskWithExitedCommandBunCouldNotWaitFor = makeTest(
+  "a task that times out names a command as still running after Bun could not wait for it, even when it has exited, as on main",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Cause, Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(function* () {
+  const originalSpawn = Bun.spawn;
+  Bun.spawn = (...args) => new Proxy(originalSpawn(...args), {
+    get: (target, property) => {
+      if (property === "exited") {
+        return target.exited.then(() => {
+          throw Object.assign(new Error("waitpid: operation not permitted"), { code: "EPERM" });
+        });
+      }
+      if (property === "exitCode" || property === "signalCode") {
+        return null;
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  yield* Task.exec("sh", ["-c", "exit 0"]).pipe(
+    Effect.catchCause((cause) => Effect.log(\`caught \${String(Cause.squash(cause)).split("\\n")[0]}\`)),
+    Effect.ensuring(Effect.sync(() => { Bun.spawn = originalSpawn; })),
+  );
+  yield* Effect.never;
+}) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "[e2e] caught PlatformError: Unknown: ChildProcess.exited (sh): Error: waitpid: operation not permitted",
+        "error: [e2e] main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "error: [e2e] sh was still running, called at main.ts:19:15, for <seconds>",
+        "error: [e2e] its output is in <run folder>/1.output",
+        "ended: [e2e], <seconds>, failed",
+        "recap: [e2e] 1.output | main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "recap: [e2e] sh was still running, called at main.ts:19:15, for <seconds>",
+        "failed: [e2e] (1 of 1 task), <seconds>",
+      ]);
+    }),
+  ),
+);
+
+export const timedOutTaskWithCommandWhoseExitWasNotObservedWhileRunning = makeTest(
+  "a task that times out after Bun could not wait for a command that is still running names that command as still running",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Cause, Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(function* () {
+  const originalSpawn = Bun.spawn;
+  Bun.spawn = (...args) => new Proxy(originalSpawn(...args), {
+    get: (target, property) => {
+      if (property === "exited") {
+        return Promise.reject(Object.assign(new Error("waitpid: operation not permitted"), { code: "EPERM" }));
+      }
+      if (property === "exitCode" || property === "signalCode") {
+        return null;
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  yield* Task.exec("sh", ["-c", "exec sleep 30"]).pipe(
+    Effect.catchCause((cause) => Effect.log(\`caught \${String(Cause.squash(cause)).split("\\n")[0]}\`)),
+    Effect.ensuring(Effect.sync(() => { Bun.spawn = originalSpawn; })),
+  );
+  yield* Effect.never;
+}) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(
+        linesBetweenTheRunLines(ran.standardError).filter((line) => !line.startsWith("killed: ")),
+      ).toEqual([
+        "error: [e2e] main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "error: [e2e] sh was still running, called at main.ts:17:15, for <seconds>",
+        "error: [e2e] its output is in <run folder>/1.output",
+        "ended: [e2e], <seconds>, failed",
+        "recap: [e2e] 1.output | main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "recap: [e2e] sh was still running, called at main.ts:17:15, for <seconds>",
+        "failed: [e2e] (1 of 1 task), <seconds>",
+      ]);
+      expect(
+        findKilledProcesses(ran.standardError).map(({ command, by }) => ({ command, by })),
+      ).toEqual([{ command: "sleep", by: "[e2e]" }]);
+    }),
+  ),
+);
+
+export const timedOutTaskWithCommandWhoseSpanUpdateFailed = makeTest(
+  "a task that times out after a command exited but a tracer the body supplies failed to record its process ID says that no command was running",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Cause, Effect, Tracer } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(function* () {
+  const underlying = yield* Effect.tracer;
+  const tracer = Tracer.make({ span: (options) => {
+    const span = underlying.span(options);
+    const attribute = span.attribute.bind(span);
+    span.attribute = (key, value) => {
+      if (key === "process.pid") {
+        throw new Error("tracer rejected the process ID");
+      }
+      attribute(key, value);
+    };
+    return span;
+  } });
+  yield* Task.exec("sh", ["-c", "exit 0"]).pipe(
+    Effect.withTracer(tracer),
+    Effect.catchCause((cause) => Effect.log(\`caught \${String(Cause.squash(cause)).split("\\n")[0]}\`)),
+  );
+  yield* Effect.never;
+}) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "[e2e] caught Error: tracer rejected the process ID",
+        "error: [e2e] main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "error: [e2e] no command was running",
+        "error: [e2e] its output is in <run folder>/1.output",
+        "ended: [e2e], <seconds>, failed",
+        "recap: [e2e] 1.output | main.ts:3:21: TaskTimedOut: timed out after 1s",
+        "recap: [e2e] no command was running",
+        "failed: [e2e] (1 of 1 task), <seconds>",
+      ]);
+    }),
+  ),
+);
+
 export const servingTaskGetsNoEndedLine = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, a task that serves prints its started, serving and closed lines in that order and no ended line, while the task that used it ends",
+  "a task that serves prints its serving and closed lines in that order, and its file holds its started line and no ended line, while the file of the task that used it ends",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -316,21 +512,21 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
   yield* Effect.log(\`using \${yield* web}\`);
 }) });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts", DEBUG_LOG_LEVEL);
+      const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode, ran.standardError).toBe(0);
       const webLines = linesOf(ran.standardError).filter((line) => line.includes(": [web]"));
-      expect(webLines).toEqual([
-        "started: [web], <seconds>, 2.output",
-        "serving: [web], <seconds>",
-        "closed: [web]",
-      ]);
-      expect(startedAndEndedLinesOf(ran.standardError)).toEqual([
+      expect(webLines).toEqual(["serving: [web], <seconds>", "closed: [web]"]);
+      expect(startedAndEndedLinesOf(ran.standardError)).toEqual([]);
+      const runDirectoryPath = findRunDirectoryPath(ran.standardError);
+      const fileLines = (fileName: string) =>
+        read(`${runDirectoryPath}/${fileName}`).pipe(
+          Effect.map((text) => linesOf(text).filter((line) => STARTED_OR_ENDED_LINE.test(line))),
+        );
+      expect(yield* fileLines("1.output")).toEqual([
         "started: [main], <seconds>, 1.output",
-        "started: [web], <seconds>, 2.output",
         "ended: [main], <seconds>, passed",
       ]);
-      expectEveryStartToEnd(ran.standardError);
-      yield* expectEachEndedLineToSayItsTaskState(project, ran);
+      expect(yield* fileLines("2.output")).toEqual(["started: [web], <seconds>, 2.output"]);
     }),
   ),
 );
@@ -344,7 +540,7 @@ export const stoppedTasksEnd = makeTest(
 import { Task } from "@sshkeda/task";
 const quick = Task.make({ name: "quick", run: Effect.void });
 const web = Task.make({ name: "web", output: Schema.String, run: Task.serve("http://web.test/") });
-const waiting = Task.make({ name: "waiting", run: Effect.never });
+const waiting = Task.make({ name: "waiting", run: Effect.log("started").pipe(Effect.andThen(Effect.never)) });
 export default Task.make({ name: "dev", run: Effect.gen(function* () {
   yield* quick;
   yield* web;
@@ -353,7 +549,7 @@ export default Task.make({ name: "dev", run: Effect.gen(function* () {
 }) });`,
       });
       const command = yield* startTaskProcess(project, "main.ts");
-      yield* command.waitForLine("[dev] waiting");
+      yield* command.waitForLine("[waiting] started");
       yield* command.sendSignal("INT");
       const exited = yield* command.waitForExit;
       expect(exited.exitCode, exited.standardError).toBe(EXIT_CODE_AFTER_SIGINT);
@@ -381,7 +577,7 @@ const STEP_COUNT = 8;
 const LINES_PER_PASSED_TASK = 2;
 
 export const startedAndEndedTimesNeverGoBack = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, the seconds on started and ended lines never go down from one line to the next and never pass the summary's",
+  "the seconds on the started lines in the task files never go down from one file to the next, each ended line's seconds are at least its started line's, the root's ended line is at or after every ended line of the tasks it awaited, and none pass the summary's",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -390,63 +586,47 @@ import { Task } from "@sshkeda/task";
 const tasks = Array.from({ length: ${STEP_COUNT} }, (_, index) => Task.make({ name: \`step-\${index}\`, run: Effect.sleep(\`\${index * 30} millis\`) }));
 export default Task.make({ name: "main", run: Task.all(tasks) });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts", DEBUG_LOG_LEVEL);
+      const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode, ran.standardError).toBe(0);
-      const seconds = ran.standardError
-        .split("\n")
-        .filter((line) => STARTED_OR_ENDED_LINE.test(line))
-        .map((line) => secondsOf(line));
-      expect(seconds.length, ran.standardError).toBe((STEP_COUNT + 1) * LINES_PER_PASSED_TASK);
-      expect(seconds, ran.standardError).toEqual(seconds.toSorted((left, right) => left - right));
+      const runDirectoryPath = findRunDirectoryPath(ran.standardError);
+      const filesInStartOrder = yield* Effect.forEach(
+        Array.from({ length: STEP_COUNT + 1 }, (_unused, index) => `${index + 1}.output`),
+        (fileName) =>
+          read(`${runDirectoryPath}/${fileName}`).pipe(
+            Effect.map((text) =>
+              text
+                .split("\n")
+                .filter((line) => STARTED_OR_ENDED_LINE.test(line))
+                .map((line) => secondsOf(line)),
+            ),
+          ),
+      );
+      for (const fileSeconds of filesInStartOrder) {
+        expect(fileSeconds, ran.standardError).toHaveLength(LINES_PER_PASSED_TASK);
+        expect(fileSeconds, ran.standardError).toEqual(
+          fileSeconds.toSorted((left, right) => left - right),
+        );
+      }
+      const startedSeconds = filesInStartOrder.map((fileSeconds) => fileSeconds[0] ?? Number.NaN);
+      expect(startedSeconds, ran.standardError).toEqual(
+        startedSeconds.toSorted((left, right) => left - right),
+      );
+      const [rootSeconds = [], ...stepSeconds] = filesInStartOrder;
+      expect(rootSeconds.at(-1) ?? Number.NaN, ran.standardError).toBeGreaterThanOrEqual(
+        Math.max(...stepSeconds.map((fileSeconds) => fileSeconds.at(-1) ?? Number.NaN)),
+      );
       const summarySeconds = secondsOf(
         ran.standardError.split("\n").find((line) => line.startsWith("passed: ")) ?? "",
       );
-      expect(Math.max(...seconds), ran.standardError).toBeLessThanOrEqual(summarySeconds);
-      expectEveryStartToEnd(ran.standardError);
-      yield* expectEachEndedLineToSayItsTaskState(project, ran);
-    }),
-  ),
-);
-
-export const errorLevelHidesStartedAndEnded = makeTest(
-  "SSHKEDA_TASK_LOG=error hides started and ended lines on the terminal and still writes them to each task's file",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "main.ts": `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Effect.fail(new Error("broke")) });`,
-      });
-      const ran = yield* runTaskProcess(project, "main.ts", ERROR_LOG_LEVEL);
-      expect(ran.exitCode, ran.standardError).toBe(1);
-      const runDirectoryPath = findRunDirectoryPath(ran.standardError);
-      expect(withSecondsNamed(ran.standardError.trimEnd())).toBe(
-        [
-          `run: ${runDirectoryPath}/`,
-          "error: [main] main.ts:3:63: Error: broke",
-          `error: [main] its output is in ${runDirectoryPath}/1.output`,
-          "recap: [main] 1.output | main.ts:3:63: Error: broke",
-          "failed: [main] (1 of 1 task), <seconds>",
-          `run: ${runDirectoryPath}/`,
-        ].join("\n"),
-      );
-      expect(
-        withSecondsNamed(withoutStackFrames(yield* read(`${runDirectoryPath}/1.output`))),
-      ).toBe(
-        [
-          "started: [main], <seconds>, 1.output",
-          "error: [main] main.ts:3:63: Error: broke",
-          `error: [main] its output is in ${runDirectoryPath}/1.output`,
-          "ended: [main], <seconds>, failed",
-          "",
-        ].join("\n"),
+      expect(Math.max(...filesInStartOrder.flat()), ran.standardError).toBeLessThanOrEqual(
+        summarySeconds,
       );
     }),
   ),
 );
 
 export const runLineOpensAndClosesTheRun = makeTest(
-  "a run's first line and last line are the same run line, and with SSHKEDA_TASK_LOG=debug each started line names a different file in the run folder whose first line is that started line",
+  "a run's first line and last line are the same run line, and each task has a different file in the run folder whose first line is its started line naming that file",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -455,82 +635,42 @@ import { Task } from "@sshkeda/task";
 const tasks = Array.from({ length: ${PARALLEL_TASK_COUNT} }, (_, index) => Task.make({ name: \`step-\${index}\`, run: Effect.log("ran") }));
 export default Task.make({ name: "main", run: Task.all(tasks) });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts", DEBUG_LOG_LEVEL);
+      const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode, ran.standardError).toBe(0);
-      const runDirectoryPath = findRunDirectoryPath(ran.standardError);
+      const runDirectoryPath = findRunDirectoryPath(ran.standardError) ?? "";
       const lines = ran.standardError.trimEnd().split("\n");
       expect(lines[0]).toBe(`run: ${runDirectoryPath}/`);
       expect(lines.at(-1)).toBe(lines[0]);
-      const startedLines = lines.filter((line) => line.startsWith("started: "));
-      expect(startedLines).toHaveLength(PARALLEL_TASK_COUNT + 1);
-      const fileNames = startedLines.map(
-        (line) => STARTED_LINE_FILE_NAME.exec(line)?.groups?.["fileName"] ?? "",
-      );
-      expect(new Set(fileNames).size, ran.standardError).toBe(startedLines.length);
-      for (const [index, fileName] of fileNames.entries()) {
-        const file = yield* read(`${runDirectoryPath}/${fileName}`);
-        expect(file.split("\n")[0]).toBe(startedLines[index]);
+      const fileNames = (yield* (yield* FileSystem.FileSystem).readDirectory(runDirectoryPath))
+        .filter((fileName) => fileName.endsWith(".output"))
+        .toSorted();
+      expect(fileNames).toHaveLength(PARALLEL_TASK_COUNT + 1);
+      const startedTaskNames = new Set<string>();
+      for (const fileName of fileNames) {
+        const firstLine = (yield* read(`${runDirectoryPath}/${fileName}`)).split("\n")[0] ?? "";
+        expect(STARTED_LINE_FILE_NAME.exec(firstLine)?.groups?.["fileName"], firstLine).toBe(
+          fileName,
+        );
+        startedTaskNames.add(TASK_NAME_AFTER_LABEL.exec(firstLine)?.groups?.["name"] ?? "");
       }
-    }),
-  ),
-);
-
-const HELD_BACK_WRITE = "200 millis";
-
-export const runLineComesBeforeWhatTheTaskFileWritesAsItLoads = makeTest(
-  "the run line is written before the run process imports the task file, even when each write to standard error is held back, so lines the task file writes straight to standard error as it loads there come after it",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const repository = yield* REPOSITORY_DIRECTORY;
-      const engine = yield* makeScratchDirectory;
-      yield* fileSystem.copy(`${repository}/src`, `${engine}/src`);
-      yield* fileSystem.copyFile(`${repository}/package.json`, `${engine}/package.json`);
-      yield* fileSystem.symlink(`${repository}/node_modules`, `${engine}/node_modules`);
-      yield* edit(
-        `${engine}/src/lib/task/internal/run-root-task.ts`,
-        "Stream.run(stdio.stderr()),",
-        `Stream.tap(() => Effect.sleep("${HELD_BACK_WRITE}")), Stream.run(stdio.stderr()),`,
-      );
-      const project = yield* makeProjectUsingTaskFrom({
-        taskPackageDirectoryPath: engine,
-        files: {
-          "main.ts": `import { isMainThread } from "node:worker_threads";
-import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-if (Bun.main !== import.meta.path && isMainThread) {
-  console.error("loading in the run process");
-  await Bun.write(Bun.stderr, "written to standard error in the run process\\n");
-}
-export default Task.make({ name: "main", run: Effect.void });`,
-        },
-      });
-      const ran = yield* runTaskProcess(project, "main.ts");
-      expect(ran.exitCode, ran.standardError).toBe(0);
-      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
-        "loading in the run process",
-        "written to standard error in the run process",
-        "passed: 1 task, <seconds>",
-      ]);
+      expect(startedTaskNames.size, ran.standardError).toBe(PARALLEL_TASK_COUNT + 1);
     }),
   ),
 );
 
 export const commandOutputReachesTheFileAsItIsWritten = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, a running command's line is in its task's file, named on the started line, while the command still runs",
+  "a running command's line is in its task's file while the command still runs",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
         "main.ts": `import { Task } from "@sshkeda/task";
 export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "echo first line; until [ -e go ]; do sleep 0.05; done; echo last line"], { print: true }) });`,
       });
-      const command = yield* startTaskProcess(project, "main.ts", DEBUG_LOG_LEVEL);
+      const command = yield* startTaskProcess(project, "main.ts");
       const printed = yield* command.waitForStandardError("[main] first line\n");
       const lines = printed.split("\n");
       const runDirectoryPath = lines[0]?.replace(/^run: /u, "") ?? "";
-      const fileName =
-        STARTED_LINE_FILE_NAME.exec(lines.find((line) => line.startsWith("started: ")) ?? "")
-          ?.groups?.["fileName"] ?? "";
+      const fileName = (yield* findTaskFileName(runDirectoryPath, "main")) ?? "";
       expect(yield* read(`${runDirectoryPath}${fileName}`)).toContain("\n[main] first line\n");
       yield* write(`${project.directory}/go`, "");
       const exited = yield* command.waitForExit;
@@ -552,6 +692,31 @@ const SEQUENTIAL_PROJECT = `import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
 const build = Task.make({ name: "build", run: Effect.log("built") });
 export default Task.make({ name: "main", run: build });`;
+
+export const runLineComesBeforeWhatTheTaskFileWritesWhileItLoads = makeTest(
+  "a run's first line is its run line, before anything its task file writes straight to standard error while the run imports it on the main thread",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { isMainThread } from "node:worker_threads";
+import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+if (Bun.main !== import.meta.path && isMainThread) {
+  console.error("loading on the main thread");
+  await Bun.write(Bun.stderr, "written to standard error on the main thread\\n");
+}
+export default Task.make({ name: "main", run: Effect.void });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "loading on the main thread",
+        "written to standard error on the main thread",
+        "passed: 1 task, <seconds>",
+      ]);
+    }),
+  ),
+);
 
 export const passingRunPrintsNoProgressLines = makeTest(
   "a passing run prints no started or ended line on the terminal, and each task's file still opens with its started line and closes with its ended line",
@@ -578,30 +743,6 @@ export const passingRunPrintsNoProgressLines = makeTest(
           "[build] built",
           "ended: [build], <seconds>, passed",
           "",
-        ].join("\n"),
-      );
-    }),
-  ),
-);
-
-export const debugLevelPrintsProgressLines = makeTest(
-  "SSHKEDA_TASK_LOG=debug prints every task's started and ended lines on the terminal, passed ones included",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({ "main.ts": SEQUENTIAL_PROJECT });
-      const ran = yield* runTaskProcess(project, "main.ts", DEBUG_LOG_LEVEL);
-      expect(ran.exitCode, ran.standardError).toBe(0);
-      const runDirectoryPath = findRunDirectoryPath(ran.standardError);
-      expect(withSecondsNamed(ran.standardError.trimEnd())).toBe(
-        [
-          `run: ${runDirectoryPath}/`,
-          "started: [main], <seconds>, 1.output",
-          "started: [build], <seconds>, 2.output",
-          "[build] built",
-          "ended: [build], <seconds>, passed",
-          "ended: [main], <seconds>, passed",
-          "passed: 2 tasks, <seconds>",
-          `run: ${runDirectoryPath}/`,
         ].join("\n"),
       );
     }),
@@ -652,10 +793,8 @@ export default Task.make({ name: "ci", run: Task.allSettled([lint, e2e]) });`,
   ),
 );
 
-const HIDDEN_AT_THE_DEFAULT_LEVEL = /^(?:started: |ended: .*, passed$)/u;
-
 export const hiddenLinesStillEndPartLines = makeTest(
-  "a line task code left unfinished ends where a started or passed ended line would have ended it, so the terminal shows what SSHKEDA_TASK_LOG=debug shows without those lines",
+  "a line task code left unfinished ends where a task starts or passes, though the terminal prints no line for either",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -672,23 +811,15 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
   yield* Effect.log("after the download");
 }) });`,
       });
-      const atTheDefaultLevel = yield* runTaskProcess(project, "main.ts");
-      expect(atTheDefaultLevel.exitCode, atTheDefaultLevel.standardError).toBe(0);
-      const atTheDebugLevel = yield* runTaskProcess(project, "main.ts", DEBUG_LOG_LEVEL);
-      expect(atTheDebugLevel.exitCode, atTheDebugLevel.standardError).toBe(0);
-      const printed = linesBetweenTheRunLines(atTheDefaultLevel.standardError);
-      expect(printed).toEqual([
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
         "output: asking ",
         "output: answered",
         "output: no newline from task code",
         "[main] after the download",
         "passed: 3 tasks, <seconds>",
       ]);
-      expect(
-        linesBetweenTheRunLines(atTheDebugLevel.standardError).filter(
-          (line) => !HIDDEN_AT_THE_DEFAULT_LEVEL.test(line),
-        ),
-      ).toEqual(printed);
     }),
   ),
 );

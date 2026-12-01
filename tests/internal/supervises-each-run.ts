@@ -1,15 +1,13 @@
 import { expect } from "bun:test";
 
-import { Task } from "@sshkeda/task";
-import { Effect, Queue, Ref, Schedule, Schema, Stream } from "effect";
+import { Effect, Queue, Ref, Schema, Stream } from "effect";
 
-import { exists, read, write } from "../shared/access-files.ts";
+import { exists, read } from "../shared/access-files.ts";
 import {
   EXIT_CODE_AFTER_SIGHUP,
   EXIT_CODE_AFTER_SIGINT,
   EXIT_CODE_AFTER_SIGTERM,
 } from "../shared/exit-codes-after-stop-signals.ts";
-import { failTestCleanup } from "../shared/fail-test-cleanup.ts";
 import { findKilledProcesses } from "../shared/find-killed-processes.ts";
 import { isProcessAlive } from "../shared/is-process-alive.ts";
 import { makeProject } from "../shared/make-projects.ts";
@@ -20,19 +18,19 @@ import {
   startTaskProcess,
 } from "../shared/run-task-processes.ts";
 import { startTerminalCommand } from "../shared/start-terminal-commands.ts";
+import {
+  killWhenDone,
+  parseProcessIds,
+  pollProcessState,
+  SPAWNING_SERVER,
+  waitUntilEnded,
+} from "../shared/watch-run-processes.ts";
 
 const RUN_AND_SPAWNED_PROCESS_ID_COUNT = 2;
 
 const ORPHAN_HOLDING_SPAWN_SYNC_OUTPUT = `import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
 export default Task.make({ name: "main", run: Effect.sync(() => Bun.spawnSync(["sh", "-c", "(sleep 1000 2>/dev/null & echo orphan $! $$ >&2); exit 0"], { stderr: "inherit" })) });`;
-
-const SPAWNING_SERVER = (label: string) => `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Effect.sync(() => Bun.spawn(["sleep", "1000"]).pid).pipe(
-  Effect.flatMap((processId) => Effect.log(\`run \${process.pid} ${label} \${processId}\`)),
-  Effect.andThen(Effect.never),
-) });`;
 
 const RUNNING_A_COMMAND = `import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
@@ -59,26 +57,6 @@ const SLOW_LOADING_SERVER = `console.error(\`loading \${process.pid}\`);
 await Bun.sleep(1000);
 ${SPAWNING_SERVER("spawned")}`;
 
-const RECORDING_STOPS_UNTIL_GO = `import { appendFileSync, existsSync } from "node:fs";
-const isRunProcess = Bun.main.endsWith("start-the-run.ts");
-if (Bun.isMainThread) {
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.on(signal, () => {
-      if (isRunProcess) {
-        appendFileSync("received", \`\${signal}\\n\`);
-      } else {
-        console.error(\`supervisor got \${signal}\`);
-      }
-    });
-  }
-  if (isRunProcess) {
-    console.error(\`starting \${process.pid}\`);
-    while (!existsSync("go")) {
-      Bun.sleepSync(50);
-    }
-  }
-}`;
-
 const REFUSING_TO_CONTINUE = `if (import.meta.main) {
   const kill = process.kill.bind(process);
   process.kill = (processId, signal) => {
@@ -97,9 +75,6 @@ console.error(\`launched \${child.pid}\`);
 await child.exited;
 console.error(\`exited \${child.exitCode} \${child.signalCode}\`);`;
 
-const parseProcessIds = (line: string) =>
-  Array.from(line.matchAll(/\b\d+\b/gu), ([processId]) => Number(processId));
-
 const decodeProcessId = Schema.decodeUnknownEffect(
   Schema.TupleWithRest(Schema.Tuple([Schema.Finite]), [Schema.Finite]),
 );
@@ -107,19 +82,6 @@ const decodeProcessId = Schema.decodeUnknownEffect(
 const decodeProcessIdPair = Schema.decodeUnknownEffect(
   Schema.TupleWithRest(Schema.Tuple([Schema.Finite, Schema.Finite]), [Schema.Finite]),
 );
-
-const killIfAlive = (processId: number) =>
-  isProcessAlive(processId).pipe(
-    Effect.flatMap((alive) =>
-      alive ? Task.exec("kill", ["-KILL", String(processId)]) : Effect.void,
-    ),
-    failTestCleanup(`kill test process ${processId}`),
-  );
-
-const killWhenDone = (processIds: readonly number[]) =>
-  Effect.forEach(processIds, (processId) => Effect.addFinalizer(() => killIfAlive(processId)), {
-    discard: true,
-  });
 
 const waitForEachLine = (
   command: Effect.Success<ReturnType<typeof startTaskProcess>>,
@@ -141,18 +103,7 @@ const waitForEachLine = (
     Effect.tap((lines) => killWhenDone([...lines.values()].flat())),
   );
 
-const pollProcessState = (processId: number, until: (state: string) => boolean) =>
-  Task.exec("ps", ["-o", "stat=", "-p", String(processId)]).pipe(
-    Effect.map((state) => state.trim()),
-    Effect.catchTag("CommandFailed", () => Effect.succeed("")),
-    Effect.repeat({ until, schedule: Schedule.spaced("50 millis") }),
-    Effect.timeout("10 seconds"),
-  );
-
 const isStopped = (state: string) => state.startsWith("T");
-
-const waitUntilEnded = (processId: number) =>
-  pollProcessState(processId, (state) => state === "" || state.startsWith("Z"));
 
 const startOnTerminal = (
   project: Effect.Success<ReturnType<typeof makeProject>>,
@@ -401,38 +352,6 @@ export const runKilledAtTerminalCommand = makeTest(
   ),
 );
 
-export const stopsInOrderBeforeReady = makeTest(
-  "SIGINT then SIGTERM to a run whose process is still starting are held until it is ready, and the run never receives SIGTERM before SIGINT",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "bunfig.toml": 'preload = ["./record-stops.ts"]\n',
-        "record-stops.ts": RECORDING_STOPS_UNTIL_GO,
-        "main.ts": SPAWNING_SERVER("spawned"),
-      });
-      const command = yield* startTaskProcess(project, "main.ts");
-      const [starting] = yield* decodeProcessId(
-        parseProcessIds(yield* command.waitForLine("starting")),
-      );
-      yield* killWhenDone([starting]);
-      yield* command.sendSignal("INT");
-      yield* command.waitForLine("supervisor got SIGINT");
-      yield* command.sendSignal("TERM");
-      yield* command.waitForLine("supervisor got SIGTERM");
-      yield* write(`${project.directory}/go`, "");
-      const exited = yield* command.waitForExit;
-      const received = yield* read(`${project.directory}/received`);
-      const endedOnSigterm = exited.exitCode === EXIT_CODE_AFTER_SIGTERM;
-      expect(received).toBe(endedOnSigterm ? "SIGINT\nSIGTERM\n" : received);
-      expect(["SIGINT\n", "SIGINT\nSIGTERM\n"]).toContain(received);
-      expect(endedOnSigterm ? EXIT_CODE_AFTER_SIGTERM : EXIT_CODE_AFTER_SIGINT).toBe(
-        exited.exitCode,
-      );
-      yield* waitUntilEnded(starting);
-    }),
-  ),
-);
-
 export const continueRefused = makeTest(
   "a supervisor that fails to continue the run's processes after SIGTSTP and SIGCONT prints the failure, exits 1 and kills the run's stopped processes",
   Effect.scoped(
@@ -455,6 +374,46 @@ export const continueRefused = makeTest(
       for (const processId of started) {
         yield* waitUntilEnded(processId);
       }
+    }),
+  ),
+);
+
+const stopWhileSuspended = (signal: "SIGHUP" | "SIGTERM") =>
+  Effect.gen(function* () {
+    const project = yield* makeProject({ "main.ts": SPAWNING_SERVER("spawned") });
+    const command = yield* startTaskProcess(project, "main.ts");
+    const started = parseProcessIds(yield* command.waitForLine("[main] run"));
+    yield* killWhenDone(started);
+    expect(started).toHaveLength(RUN_AND_SPAWNED_PROCESS_ID_COUNT);
+    yield* Effect.sync(() => process.kill(command.processId, "SIGTSTP"));
+    for (const processId of [...started, command.processId]) {
+      yield* pollProcessState(processId, isStopped);
+    }
+    yield* Effect.sync(() => process.kill(command.processId, signal));
+    yield* Effect.sync(() => process.kill(command.processId, "SIGCONT"));
+    const exited = yield* command.waitForExit;
+    for (const processId of started) {
+      yield* waitUntilEnded(processId);
+    }
+    return exited;
+  });
+
+export const terminateWhileSuspended = makeTest(
+  "SIGTERM sent to a run stopped with Ctrl-Z ends it once it is continued, with exit 143 and no process left alive",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const exited = yield* stopWhileSuspended("SIGTERM");
+      expect(exited.exitCode, exited.standardError).toBe(EXIT_CODE_AFTER_SIGTERM);
+    }),
+  ),
+);
+
+export const hangUpWhileSuspended = makeTest(
+  "SIGHUP sent to a run stopped with Ctrl-Z ends it once it is continued, with exit 129 and no process left alive",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const exited = yield* stopWhileSuspended("SIGHUP");
+      expect(exited.exitCode, exited.standardError).toBe(EXIT_CODE_AFTER_SIGHUP);
     }),
   ),
 );

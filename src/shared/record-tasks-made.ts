@@ -1,5 +1,8 @@
 import type { Task } from "../lib/task/index.ts";
-import { filePathOfLocation, findMakingLocation } from "./find-user-locations-in-stack-traces.ts";
+import {
+  filePathOfLocation,
+  findMakingLocationAndDefinitionFile,
+} from "./find-user-locations-in-stack-traces.ts";
 import { isInsideTaskBody } from "./mark-task-worker-thread-contexts.ts";
 import { readTaskOptions } from "./resolve-task-options.ts";
 
@@ -8,6 +11,7 @@ const tasksMadeByName = new Map<
   readonly {
     readonly task: Task;
     readonly location: string | undefined;
+    readonly definitionFile: string | null;
     readonly madeInTaskBody: boolean;
   }[]
 >();
@@ -39,7 +43,11 @@ export const findDefinitionNotGiven = (madeTask: Task) => definitionsNotGiven.ge
 export const recordTaskMade = (madeTask: Task) => {
   tasksMadeByName.set(madeTask.name, [
     ...(tasksMadeByName.get(madeTask.name) ?? []),
-    { task: madeTask, location: findMakingLocation(), madeInTaskBody: isInsideTaskBody() },
+    {
+      task: madeTask,
+      ...findMakingLocationAndDefinitionFile(),
+      madeInTaskBody: isInsideTaskBody(),
+    },
   ]);
 };
 
@@ -48,7 +56,12 @@ export const recordTaskMadeIn = (madeTask: Task, filePath: string) => {
     madeTask.name,
     (tasksMadeByName.get(madeTask.name) ?? []).map((made) =>
       made.task === madeTask
-        ? { task: made.task, location: filePath, madeInTaskBody: made.madeInTaskBody }
+        ? {
+            task: made.task,
+            location: filePath,
+            definitionFile: filePath,
+            madeInTaskBody: made.madeInTaskBody,
+          }
         : made,
     ),
   );
@@ -65,6 +78,14 @@ export const findFileThatMade = (task: Task) => {
     (madeTask) => madeTask.task === task,
   )?.location;
   return location === undefined ? null : filePathOfLocation(location);
+};
+
+export const findDefinitionOf = (task: Task) => {
+  const made = listTasksMadeWithName(task.name).find((madeTask) => madeTask.task === task);
+  const definitionFile = made?.definitionFile ?? null;
+  return definitionFile === null
+    ? null
+    : { file: definitionFile, location: made?.location ?? null };
 };
 
 export const isMadeByThisCopy = (task: Task) => findTasksMadeWithName(task.name).includes(task);

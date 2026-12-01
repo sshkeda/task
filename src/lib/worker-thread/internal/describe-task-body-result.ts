@@ -90,6 +90,14 @@ export const describeTaskBodyResult = (
       ),
     );
   }
+  if (Option.isSome(body.refusedAsMadeIn)) {
+    return Effect.succeed(
+      TaskFiberResult.cases.Failed.make({
+        ...reportCause(taskExit.cause),
+        refusedAsMadeIn: body.refusedAsMadeIn.value,
+      }),
+    );
+  }
   if (!Cause.hasInterruptsOnly(taskExit.cause)) {
     return Effect.succeed(describeBodyFailure(taskExit.cause));
   }
