@@ -2,7 +2,6 @@ import { Schema } from "effect";
 
 import {
   HomeDirectoryPathMissing,
-  LogLevelInvalid,
   SetupLimitInvalid,
   StateDirectoryPathBlank,
   WorkerCountAboveMaximum,
@@ -13,7 +12,6 @@ export const USAGE_ERROR_EXIT_CODE = 2;
 
 export const ENVIRONMENT_USAGE_ERRORS = [
   HomeDirectoryPathMissing,
-  LogLevelInvalid,
   SetupLimitInvalid,
   StateDirectoryPathBlank,
   WorkerCountAboveMaximum,

@@ -196,7 +196,8 @@ export const makeTraceTracer = (
       const end = span.end.bind(span);
       const ending = { hasEnded: false };
       span.end = (endTime, exit) => {
-        const isExported = span.sampled && !ending.hasEnded;
+        const isExported =
+          span.sampled && !ending.hasEnded && findTaskSpan(span)?.isDiscarded !== true;
         ending.hasEnded = true;
         end(endTime, exit);
         const spanJson = isExported

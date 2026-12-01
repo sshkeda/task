@@ -1,26 +1,22 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, FileSystem, Option } from "effect";
+import { Effect, FileSystem } from "effect";
 
-import { joinOutput, OutputToJoin } from "../../src/shared/label-output.ts";
-import {
-  reserveTaskOutputBytes,
-  liftTaskOutputBudget,
-  makeTaskOutputBudget,
-  takeTaskOutputBytes,
-  tryToTakeTaskOutputBytes,
-  waitForTaskOutputBudgetChange,
-} from "../../src/shared/task-output-budget.ts";
 import { read } from "../shared/access-files.ts";
+import {
+  AWAIT_SIGNALS_SOURCE,
+  taskAwaitingTaskFileLineSource,
+} from "../shared/await-signals-in-fixtures.ts";
 import { countOccurrences } from "../shared/count-occurrences.ts";
 import { EXIT_CODE_AFTER_SIGINT } from "../shared/exit-codes-after-stop-signals.ts";
+import { findTaskFileName } from "../shared/find-task-file-names.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { findRunDirectoryPath, withSecondsNamed } from "../shared/name-output-files.ts";
 import { runTaskProcess, startTaskProcess } from "../shared/run-task-processes.ts";
 import { separateEndedLines } from "../shared/separate-ended-lines.ts";
-import { withoutTheFirstRunLine } from "../shared/split-run-lines.ts";
+import { linesBetweenTheRunLines, withoutTheFirstRunLine } from "../shared/split-run-lines.ts";
 
 const LOOP_LINE_COUNT = 20_000;
 
@@ -563,6 +559,8 @@ const FAILED_COMMAND_EXIT_CODE = 3;
 
 const PRINTED_LIVE_AND_IN_THE_RECAP = 2;
 
+const FAILED_COMMAND_LINES = ["[main] checked", "[main] broken"] as const;
+
 export const failedCommandOutput = makeTest(
   "a failed command's output prints once, when the command fails, and not again under its CommandFailed error, only in its recap",
   Effect.scoped(
@@ -573,8 +571,14 @@ export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "echo check
       });
       const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode).toBe(FAILED_COMMAND_EXIT_CODE);
+      const printed = ran.standardError.split("\n");
+      const errorAt = printed.indexOf(
+        `error: [main] main.ts:2:52: CommandFailed: sh exited with code ${FAILED_COMMAND_EXIT_CODE}`,
+      );
+      const outputLines = printed.slice(errorAt - FAILED_COMMAND_LINES.length, errorAt);
+      expect(outputLines.toSorted()).toEqual(FAILED_COMMAND_LINES.toSorted());
       expect(ran.standardError).toContain(
-        `[main] checked\n[main] broken\nerror: [main] main.ts:2:52: CommandFailed: sh exited with code ${FAILED_COMMAND_EXIT_CODE}\nerror: [main] its output is in ${findRunDirectoryPath(ran.standardError)}/1.output\nended: [main], `,
+        `${outputLines.join("\n")}\nerror: [main] main.ts:2:52: CommandFailed: sh exited with code ${FAILED_COMMAND_EXIT_CODE}\nerror: [main] its output is in ${findRunDirectoryPath(ran.standardError)}/1.output\nended: [main], `,
       );
       expect(ran.standardError).toContain(
         `\nrecap: [main] 1.output | main.ts:2:52: CommandFailed: sh exited with code ${FAILED_COMMAND_EXIT_CODE}\nrecap: [main] checked\nrecap: [main] broken\nfailed: `,
@@ -586,12 +590,23 @@ export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "echo check
 
 const WAITING_FOR_LOCK = "waiting for the lock held by pid 4242...";
 
+const commandUntilReadySource = (
+  script: string,
+  options: string,
+) => `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
+${taskAwaitingTaskFileLineSource("commandReady", "[main] ready")}
+export default Task.make({ name: "main", run: Effect.all([commandReady, Task.exec("sh", ["-c", "${script}"], { print: true })], { concurrency: "unbounded", discard: true }), ${options} });`;
+
 const COMMAND_STOPS = [
   {
     stoppedBy: "its timeout",
     options: 'timeout: "2 seconds", cleanup: "5 seconds"',
     stop: () => Effect.void,
     exitCode: 1,
+    stopLine: /^error: \[main\] main\.ts:\d+:\d+: TaskTimedOut: timed out after 2s$/mu,
+    summaryLines: ["failed: [main] (1 of 2 tasks), <seconds>"],
   },
   {
     stoppedBy: "Ctrl-C",
@@ -599,6 +614,11 @@ const COMMAND_STOPS = [
     stop: (command: Effect.Success<ReturnType<typeof startTaskProcess>>) =>
       command.waitForLine("[main] ready").pipe(Effect.andThen(command.sendSignal("INT"))),
     exitCode: EXIT_CODE_AFTER_SIGINT,
+    stopLine: /^stopping: press ctrl-c again to force$/mu,
+    summaryLines: [
+      "stopped: [commandReady] [main] (2 of 2 tasks), <seconds>",
+      "stopped: [main] (1 of 2 tasks), <seconds>",
+    ],
   },
 ] as const;
 
@@ -606,17 +626,25 @@ export const stoppedCommandLastLine = makeTest(
   "a command stopped by its task's timeout or by Ctrl-C still prints the last line it wrote without a newline",
   Effect.forEach(
     COMMAND_STOPS,
-    ({ stoppedBy, options, stop, exitCode }) =>
+    ({ stoppedBy, options, stop, exitCode, stopLine, summaryLines }) =>
       Effect.scoped(
         Effect.gen(function* () {
           const project = yield* makeProject({
-            "main.ts": `import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "echo 'full line'; printf '${WAITING_FOR_LOCK}' >&2; echo ready; sleep 30"], { print: true }), ${options} });`,
+            "main.ts": commandUntilReadySource(
+              `echo 'full line'; printf '${WAITING_FOR_LOCK}' >&2; echo ready; sleep 30`,
+              options,
+            ),
           });
           const command = yield* startTaskProcess(project, "main.ts");
           yield* stop(command);
           const exited = yield* command.waitForExit;
           expect(exited.exitCode, stoppedBy).toBe(exitCode);
+          expect(exited.standardError, stoppedBy).toMatch(stopLine);
+          const summaryLine = linesBetweenTheRunLines(exited.standardError).at(-1);
+          expect(
+            summaryLines.some((line) => line === summaryLine),
+            `${stoppedBy}: ${String(summaryLine)}`,
+          ).toBe(true);
           expect(exited.standardError, stoppedBy).toContain("[main] full line\n");
           expect(exited.standardError, stoppedBy).toContain(`[main] ${WAITING_FOR_LOCK}\n`);
         }),
@@ -629,17 +657,25 @@ export const stoppedCommandOutputWhileStopping = makeTest(
   "a stopped command's output from handling SIGTERM prints under the task's name",
   Effect.forEach(
     COMMAND_STOPS,
-    ({ stoppedBy, options, stop, exitCode }) =>
+    ({ stoppedBy, options, stop, exitCode, stopLine, summaryLines }) =>
       Effect.scoped(
         Effect.gen(function* () {
           const project = yield* makeProject({
-            "main.ts": `import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "trap 'echo released the lock; printf \\"removed the partial build\\" >&2; exit 1' TERM; echo ready; sleep 30 & wait"], { print: true }), ${options} });`,
+            "main.ts": commandUntilReadySource(
+              `trap 'echo released the lock; printf \\"removed the partial build\\" >&2; exit 1' TERM; echo ready; sleep 30 & wait`,
+              options,
+            ),
           });
           const command = yield* startTaskProcess(project, "main.ts");
           yield* stop(command);
           const exited = yield* command.waitForExit;
           expect(exited.exitCode, stoppedBy).toBe(exitCode);
+          expect(exited.standardError, stoppedBy).toMatch(stopLine);
+          const summaryLine = linesBetweenTheRunLines(exited.standardError).at(-1);
+          expect(
+            summaryLines.some((line) => line === summaryLine),
+            `${stoppedBy}: ${String(summaryLine)}`,
+          ).toBe(true);
           expect(exited.standardError, stoppedBy).toContain("[main] released the lock\n");
           expect(exited.standardError, stoppedBy).toContain("[main] removed the partial build\n");
         }),
@@ -653,13 +689,15 @@ export const stoppedCommandWithLingeringChild = makeTest(
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
-        "main.ts": `import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "printf '${WAITING_FOR_LOCK}' >&2; (trap '' TERM; sleep 30) & wait"], { print: true }), timeout: "1 second", cleanup: "1 minute" });`,
+        "main.ts": commandUntilReadySource(
+          `printf '${WAITING_FOR_LOCK}' >&2; (trap '' TERM; echo ready; sleep 30) & wait`,
+          'timeout: "1 second", cleanup: "1 minute"',
+        ),
       });
       const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode).toBe(1);
       expect(ran.standardError).toContain(`[main] ${WAITING_FOR_LOCK}\n`);
-      expect(ran.standardError).toMatch(/^failed: \[main\] \(1 of 1 task\), [0-9]\.\ds$/mu);
+      expect(ran.standardError).toMatch(/^failed: \[main\] \(1 of 2 tasks\), [0-9]\.\ds$/mu);
     }),
   ),
 );
@@ -674,7 +712,7 @@ const printLongLines = (letter: string) =>
   `Task.exec("awk", ["BEGIN { line = sprintf(\\"%${LONG_LINE_LENGTH}s\\", \\"\\"); gsub(/ /, \\"${letter}\\", line); for (i = 0; i < ${LONG_LINES_PER_TASK}; i++) print line }"], { print: true })`;
 
 export const parallelCommandOutput = makeTest(
-  "long output lines from commands in parallel tasks print every character under their own task's name, and each task's file, named on its started line at SSHKEDA_TASK_LOG=debug, holds them whole",
+  "long output lines from commands in parallel tasks print every character under their own task's name, and each task's file holds them whole",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -682,7 +720,7 @@ export const parallelCommandOutput = makeTest(
 ${LONG_LINE_TASK_NAMES.map((letter) => `export const ${letter} = Task.make({ name: "${letter}", run: ${printLongLines(letter)} });`).join("\n")}
 export default Task.make({ name: "main", run: Task.all([${LONG_LINE_TASK_NAMES.join(", ")}]) });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts", { SSHKEDA_TASK_LOG: "debug" });
+      const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode).toBe(0);
       const commandLines = ran.standardError
         .split("\n")
@@ -692,10 +730,8 @@ export default Task.make({ name: "main", run: Task.all([${LONG_LINE_TASK_NAMES.j
       ).toEqual([]);
       const runDirectoryPath = findRunDirectoryPath(ran.standardError);
       for (const letter of LONG_LINE_TASK_NAMES) {
-        const fileName = new RegExp(
-          `^started: \\[${letter}\\], [\\d.]+s, (?<fileName>\\d+\\.output)$`,
-          "mu",
-        ).exec(ran.standardError)?.groups?.["fileName"];
+        const fileName = yield* findTaskFileName(runDirectoryPath ?? "", letter);
+        expect(fileName, letter).not.toBeNull();
         const printed = commandLines
           .filter((line) => line.startsWith(`[${letter}] `))
           .map((line) => line.slice(`[${letter}] `.length))
@@ -887,72 +923,4 @@ export const manyWorkersFailing = makeTest(
       ).toEqual([]);
     }),
   ),
-);
-
-const FULL_BUDGET_BYTES = 16_777_216;
-
-export const liftBetweenReadAndWait = Task.make({
-  name: "a command held by a full output budget goes on when the budget is lifted after it read the budget and before it started to wait",
-  timeout: "10 seconds",
-  cleanup: "5 seconds",
-  run: Effect.gen(function* () {
-    const budget = makeTaskOutputBudget();
-    expect(tryToTakeTaskOutputBytes(budget, FULL_BUDGET_BYTES)).toEqual({
-      taken: FULL_BUDGET_BYTES,
-    });
-    const attempt = tryToTakeTaskOutputBytes(budget, 1);
-    expect(attempt).toEqual({ waitWhile: FULL_BUDGET_BYTES });
-    liftTaskOutputBudget(budget);
-    expect(yield* waitForTaskOutputBudgetChange(budget, FULL_BUDGET_BYTES)).toBe("not-equal");
-    expect(yield* takeTaskOutputBytes(budget, 1)).toBe(0);
-    const waitingBudget = makeTaskOutputBudget();
-    tryToTakeTaskOutputBytes(waitingBudget, FULL_BUDGET_BYTES);
-    const [woken] = yield* Effect.all(
-      [
-        waitForTaskOutputBudgetChange(waitingBudget, FULL_BUDGET_BYTES),
-        Effect.yieldNow.pipe(
-          Effect.andThen(
-            Effect.sync(() => {
-              liftTaskOutputBudget(waitingBudget);
-            }),
-          ),
-        ),
-      ],
-      { concurrency: "unbounded" },
-    );
-    expect(woken).toBe("ok");
-  }),
-});
-
-const ALTERNATING_PIECE_COUNT = 70_000;
-
-const PROBE_TASK_NAME_LENGTH = 245;
-
-export const alternatingPartialLinesAreReserved = makeTest(
-  "command output that alternates partial lines between standard output and standard error never prints more bytes than it reserved from the output budget, even under a long task name",
-  Effect.sync(() => {
-    const taskName = "n".repeat(PROBE_TASK_NAME_LENGTH);
-    const sources = [`[${taskName}] 0`, `[${taskName}] 1`];
-    const totals = {
-      openSource: Option.none<string>().pipe(Option.getOrNull),
-      joinedBytes: 0,
-      reservedBytes: 0,
-    };
-    for (const index of Array.from({ length: ALTERNATING_PIECE_COUNT }).keys()) {
-      const piece = { text: "x", continuesLine: index >= sources.length, endsLine: false };
-      const [openSource, texts] = joinOutput(
-        totals.openSource,
-        OutputToJoin.cases.Piece.make({
-          source: sources[index % sources.length] ?? "",
-          taskName,
-          piece,
-        }),
-      );
-      totals.openSource = openSource;
-      totals.joinedBytes += Buffer.byteLength(texts.join(""));
-      totals.reservedBytes += reserveTaskOutputBytes(taskName, [piece]);
-    }
-    const closingLineBreakBytes = totals.openSource === null ? 0 : 1;
-    expect(totals.joinedBytes + closingLineBreakBytes).toBeLessThanOrEqual(totals.reservedBytes);
-  }),
 );

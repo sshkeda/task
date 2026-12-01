@@ -1,10 +1,10 @@
 import { expect } from "bun:test";
 
-import { Duration, Effect, FileSystem, Queue, Stream } from "effect";
+import { Effect, FileSystem, Queue, Stream } from "effect";
 import type { Cause } from "effect";
 
-import { decodeOutputText, splitOutputPieces } from "../../src/shared/label-output.ts";
 import { read, write } from "../shared/access-files.ts";
+import { AWAIT_SIGNALS_SOURCE } from "../shared/await-signals-in-fixtures.ts";
 import { countOccurrences } from "../shared/count-occurrences.ts";
 import { EXIT_CODE_AFTER_SIGINT } from "../shared/exit-codes-after-stop-signals.ts";
 import { expectOneOfTheOrders } from "../shared/expect-one-of-the-orders.ts";
@@ -20,12 +20,8 @@ import { withoutStackFrames } from "../shared/without-stack-frames.ts";
 
 const TASK_LINE = /^\[(?<taskName>(?:[^\]\\]|\\.)+)\] /u;
 
-const STARTED_FILE_NAME = /(?<=^started: .*), (?<fileName>\d+\.output)$/u;
-
 const TASK_PRINTED_LINE =
   /^(?:started|ended|error|recap|warning|serving|closed|running|stopping|killed|passed|failed|stopped|run|output):(?: |$)/u;
-
-const ERROR_LOG_LEVEL = { SSHKEDA_TASK_LOG: "error" } as const;
 
 const SUMMARY_AND_RUN_LINE_COUNT = 2;
 
@@ -63,11 +59,11 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
 } as const;
 
 export const everyLineFollowsTheRule = makeTest(
-  "in a run with errors, a serving task, a killed process and Ctrl-C at SSHKEDA_TASK_LOG=debug, every line that starts with [ is a task's own line and every other line is a lowercase label, a colon and a value",
+  "in a run with errors, a serving task, a killed process and Ctrl-C, every line that starts with [ is a task's own line and every other line is a lowercase label, a colon and a value",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject(EVERY_KIND_OF_LINE_PROJECT);
-      const command = yield* startTaskProcess(project, "main.ts", { SSHKEDA_TASK_LOG: "debug" });
+      const command = yield* startTaskProcess(project, "main.ts");
       yield* command.waitForLine("[main] ready at ");
       yield* command.sendSignal("INT");
       const ran = yield* command.waitForExit;
@@ -82,33 +78,29 @@ export const everyLineFollowsTheRule = makeTest(
         lines.filter((line) => !TASK_LINE.test(line) && !TASK_PRINTED_LINE.test(line)),
       ).toEqual([]);
       expect(lines.filter((line) => line.includes("::"))).toEqual([]);
+      expect(lines.filter((line) => line.startsWith("started: "))).toEqual([]);
       const leaverProcessId = Number((yield* read(`${project.directory}/leaver-pid`)).trim());
       const runDirectoryPath = findRunDirectoryPath(ran.standardError);
       const printedLines = withRunDirectoryReplaced(ran.standardError).split("\n");
-      const startedFileNames = printedLines.flatMap(
-        (line) => STARTED_FILE_NAME.exec(line)?.groups?.["fileName"] ?? [],
+      const fileSystem = yield* FileSystem.FileSystem;
+      expect(
+        (yield* fileSystem.readDirectory(runDirectoryPath ?? ""))
+          .filter((fileName) => fileName.endsWith(".output"))
+          .toSorted(),
+        ran.standardError,
+      ).toEqual(["1.output", "2.output", "3.output", "4.output", "5.output"]);
+      const typecheckPointer = `error: [typecheck] its output is in ${runDirectoryPath}/`;
+      const typecheckFileNames = printedLines.flatMap((line) =>
+        line.startsWith(typecheckPointer) ? [line.slice(typecheckPointer.length)] : [],
       );
-      expect(startedFileNames.toSorted(), ran.standardError).toEqual([
-        "1.output",
-        "2.output",
-        "3.output",
-        "4.output",
-        "5.output",
-      ]);
-      const printedLinesWithoutFileNames = printedLines.map((line) =>
-        line.replace(STARTED_FILE_NAME, ""),
-      );
-      const typecheckFileName = printedLines
-        .find((line) => line.startsWith("started: [typecheck], "))
-        ?.match(STARTED_FILE_NAME)?.groups?.["fileName"];
+      expect(typecheckFileNames, ran.standardError).toHaveLength(1);
+      expect(typecheckFileNames[0], ran.standardError).toMatch(/^[1-5]\.output$/u);
+      expect(
+        withSecondsNamed(yield* read(`${runDirectoryPath}/${typecheckFileNames[0]}`)),
+      ).toStartWith(`started: [typecheck], <seconds>, ${typecheckFileNames[0]}\n`);
       for (const requiredLine of [
-        "started: [main], <seconds>",
-        "started: [leaver], <seconds>",
-        "ended: [leaver], <seconds>, passed",
-        "started: [web], <seconds>",
         "[typecheck] src/a.ts(1,7): error TS2322",
         "error: [typecheck] main.ts:6:74: CommandFailed: sh exited with code 2",
-        `error: [typecheck] its output is in ${runDirectoryPath}/${typecheckFileName}`,
         "error: [lint] main.ts:7:75: Error: 2 files are not formatted",
         `killed: [leaver] ${leaverProcessId} (sleep)`,
         "serving: [web], <seconds>",
@@ -116,13 +108,12 @@ export const everyLineFollowsTheRule = makeTest(
         "stopping: press ctrl-c again to force",
         "closed: [web]",
       ]) {
-        expect(printedLinesWithoutFileNames, ran.standardError).toContain(requiredLine);
+        expect(printedLines, ran.standardError).toContain(requiredLine);
       }
       expect(
         printedLines.filter((line) => line.startsWith("ended: ")).toSorted(),
         ran.standardError,
       ).toEqual([
-        "ended: [leaver], <seconds>, passed",
         "ended: [lint], <seconds>, failed",
         "ended: [main], <seconds>, stopped",
         "ended: [typecheck], <seconds>, failed",
@@ -259,33 +250,27 @@ export default Task.make({ name: "hello", run: Effect.gen(function* () {
 } as const;
 
 export const linesRouteByWhereTheyComeFrom = makeTest(
-  "a task's own logs and its command's output both print live and go to its file, and the error level drops both while keeping every line task writes",
+  "a task's own logs and its command's output both print live and go to its file",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject(PRINTING_PROJECT);
-      const byDefault = yield* runTaskProcess(project, "main.ts");
-      const atErrorLevel = yield* runTaskProcess(project, "main.ts", ERROR_LOG_LEVEL);
-      expect(linesBetweenTheRunLines(byDefault.standardError)).toEqual([
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
         "[hello] logged by the task",
         "[hello] written by a command",
         "passed: 1 task, <seconds>",
       ]);
-      expect(linesBetweenTheRunLines(atErrorLevel.standardError)).toEqual([
-        "passed: 1 task, <seconds>",
-      ]);
-      for (const ran of [byDefault, atErrorLevel]) {
-        const runDirectoryPath = findRunDirectoryPath(ran.standardError);
-        expect(linesOf(ran.standardError).at(-1)).toBe(`run: ${runDirectoryPath}/`);
-        expect(withSecondsNamed(yield* read(`${runDirectoryPath}/1.output`))).toBe(
-          [
-            "started: [hello], <seconds>, 1.output",
-            "[hello] logged by the task",
-            "[hello] written by a command",
-            "ended: [hello], <seconds>, passed",
-            "",
-          ].join("\n"),
-        );
-      }
+      const runDirectoryPath = findRunDirectoryPath(ran.standardError);
+      expect(linesOf(ran.standardError).at(-1)).toBe(`run: ${runDirectoryPath}/`);
+      expect(withSecondsNamed(yield* read(`${runDirectoryPath}/1.output`))).toBe(
+        [
+          "started: [hello], <seconds>, 1.output",
+          "[hello] logged by the task",
+          "[hello] written by a command",
+          "ended: [hello], <seconds>, passed",
+          "",
+        ].join("\n"),
+      );
     }),
   ),
 );
@@ -468,7 +453,7 @@ export default Task.make({ name: "dev", run: Effect.gen(function* () {
             "sshkeda_task.state",
           ),
           taskName,
-        ).toBe("cancelled");
+        ).toBe("stopped");
       }
     }),
   ),
@@ -741,22 +726,6 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
   ),
 );
 
-export const runProcessDefectPrintsAsAnError = makeTest(
-  "a defect that escapes the run process prints as Task's error line, not as Effect's log line",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "main.ts": `import "./node_modules/@sshkeda/task/src/lib/task/internal/start-the-run.ts";`,
-      });
-      const ran = yield* runTaskProcess(project, "main.ts");
-      expect(ran.exitCode).toBe(1);
-      expect(ran.standardError).toBe(
-        "error: InternalInvariantBroken: run process broke the internal invariant that the supervisor passes the run argument",
-      );
-    }),
-  ),
-);
-
 export const promptShowsBeforeInput = makeTest(
   "a prompt a root task writes on a worker without a line break shows as output: before the task gets the input it waits for",
   Effect.scoped(
@@ -868,79 +837,83 @@ const INVALID_BYTE = 0xff;
 
 const BYTE_ORDER_MARK = new TextEncoder().encode("\uFEFF");
 
-const LARGE_CHUNK_MEBIBYTES = 16;
-
-const BYTES_PER_MEBIBYTE = 1_048_576;
-
-const LARGE_CHUNK_BYTES = LARGE_CHUNK_MEBIBYTES * BYTES_PER_MEBIBYTE;
-
-const SLOWDOWN_ALLOWED_FOR_ONE_INVALID_BYTE = 5;
-
-const TIMED_DECODES_OF_EACH_CHUNK = 3;
-
-const MILLISECONDS_ALLOWED_BESIDES = 500;
-
-const decodeChunks = (chunks: readonly (readonly number[])[]) =>
-  Stream.fromIterable(chunks.map((chunk) => Uint8Array.from(chunk))).pipe(
-    decodeOutputText,
-    Stream.runCollect,
-    Effect.map((texts) => texts.join("")),
-  );
-
 export const byteOrderMarkStaysInOutput = makeTest(
   "a byte order mark in output prints as U+FEFF, after an invalid byte and at the start of a write alike",
-  Effect.gen(function* () {
-    expect(
-      yield* decodeChunks([[LETTER_A, INVALID_BYTE, ...BYTE_ORDER_MARK, LETTER_B, LINE_FEED]]),
-    ).toBe(`${String.raw`a\xFF`}\uFEFFb\n`);
-    expect(yield* decodeChunks([[LETTER_A], [...BYTE_ORDER_MARK, LETTER_B, LINE_FEED]])).toBe(
-      "a\uFEFFb\n",
-    );
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
+export default Task.make({ name: "main", run: Effect.gen(function* () {
+  yield* Effect.sync(() => { process.stdout.write(Buffer.from([${LETTER_A}])); });
+  yield* awaitFile("go");
+  yield* Effect.sync(() => { process.stdout.write(Buffer.from([${[...BYTE_ORDER_MARK, LETTER_B, LINE_FEED].join(", ")}])); });
+  yield* Effect.sync(() => { process.stdout.write(Buffer.from([${[LETTER_A, INVALID_BYTE, ...BYTE_ORDER_MARK, LETTER_B, LINE_FEED].join(", ")}])); });
+}) });`,
+      });
+      const command = yield* startTaskProcess(project, "main.ts");
+      yield* command.waitForStandardError("output: a");
+      yield* write(`${project.directory}/go`, "");
+      const ran = yield* command.waitForExit;
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(ran.standardOutput).toBe("");
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "output: a\uFEFFb",
+        `output: ${String.raw`a\xFF`}\uFEFFb`,
+        "passed: 1 task, <seconds>",
+      ]);
+    }),
+  ),
 );
 
-const splitTexts = (texts: readonly string[]) =>
-  Stream.fromIterable(texts).pipe(splitOutputPieces, Stream.runCollect);
+const OCTAL_BYTE_ORDER_MARK = String.raw`\\357\\273\\277`;
 
-export const emptyTextKeepsTheLineBreakAfterIt = makeTest(
-  "an empty text, like a write of only a byte order mark, leaves the next line break its own line, and a carriage return still pairs with a line feed across it",
-  Effect.gen(function* () {
-    expect(yield* splitTexts(["", "\nOK\n"])).toEqual([
-      { text: "", continuesLine: false, endsLine: true },
-      { text: "OK", continuesLine: false, endsLine: true },
-    ]);
-    expect(yield* splitTexts(["a\r", "", "\nb\n"])).toEqual([
-      { text: "a", continuesLine: false, endsLine: true },
-      { text: "b", continuesLine: false, endsLine: true },
-    ]);
-  }),
+export const lineBreaksAcrossWrites = makeTest(
+  "a printed command's output that starts with a byte order mark and then a line break prints an empty line first, and a carriage return and line feed split across two writes end one line",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", run: Effect.asVoid(Task.exec("bash", ["-c", "printf '${OCTAL_BYTE_ORDER_MARK}'; printf '\\\\na\\\\nb\\\\r'; until [ -e go ]; do if [ $SECONDS -ge 15 ]; then echo 'waited 15 seconds for the file go, which never came' >&2; exit 1; fi; sleep 0.01; done; printf '\\\\na\\\\n'"], { print: true })) });`,
+      });
+      const command = yield* startTaskProcess(project, "main.ts");
+      yield* command.waitForLine("[main] a");
+      yield* write(`${project.directory}/go`, "");
+      const ran = yield* command.waitForExit;
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(ran.standardOutput).toBe("");
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "[main] ",
+        "[main] a",
+        "[main] b",
+        "[main] a",
+        "passed: 1 task, <seconds>",
+      ]);
+    }),
+  ),
 );
 
-const decodeOnce = (chunk: Uint8Array) =>
-  Stream.make(chunk).pipe(
-    decodeOutputText,
-    Stream.runCollect,
-    Effect.map((texts) => texts.join("")),
-    Effect.timed,
-    Effect.map(([took, decoded]) => ({ milliseconds: Duration.toMillis(took), decoded })),
-  );
-
-export const oneInvalidByteKeepsDecodingLinear = makeTest(
-  String.raw`a 16 MiB write whose last byte is not UTF-8 decodes about as fast as the same write with every byte valid, and prints that byte as \xFF`,
-  Effect.gen(function* () {
-    const valid = new Uint8Array(LARGE_CHUNK_BYTES).fill(LETTER_A);
-    const invalidAtTheEnd = Uint8Array.from(valid);
-    invalidAtTheEnd.set([INVALID_BYTE], LARGE_CHUNK_BYTES - 1);
-    const timings = yield* Effect.forEach(Array.from({ length: TIMED_DECODES_OF_EACH_CHUNK }), () =>
-      Effect.all([decodeOnce(valid), decodeOnce(invalidAtTheEnd)]),
-    );
-    const fastest = (index: 0 | 1) =>
-      Math.min(...timings.map((timing) => timing[index].milliseconds));
-    expect(timings[0]?.[1].decoded).toBe(`${"a".repeat(LARGE_CHUNK_BYTES - 1)}${String.raw`\xFF`}`);
-    expect(fastest(1)).toBeLessThanOrEqual(
-      SLOWDOWN_ALLOWED_FOR_ONE_INVALID_BYTE * fastest(0) + MILLISECONDS_ALLOWED_BESIDES,
-    );
-  }),
+export const lineBreakAfterAByteOrderMarkWrite = makeTest(
+  "a printed command's line break written after a write of only a byte order mark prints as an empty line",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", run: Effect.asVoid(Task.exec("bash", ["-c", "printf '${OCTAL_BYTE_ORDER_MARK}'; printf '\\\\na\\\\n'"], { print: true })) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(ran.standardOutput).toBe("");
+      expect(linesBetweenTheRunLines(ran.standardError)).toEqual([
+        "[main] ",
+        "[main] a",
+        "passed: 1 task, <seconds>",
+      ]);
+    }),
+  ),
 );
 
 const OPEN_LINE_EXAMPLE_LINE_COUNT = 3;

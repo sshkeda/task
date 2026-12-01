@@ -1,4 +1,14 @@
-import { Cause, Clock, Deferred, Effect, Exit, FiberSet, Option, Ref } from "effect";
+import {
+  Cause,
+  Clock,
+  Deferred,
+  Effect,
+  Exit,
+  FiberSet,
+  Option,
+  Ref,
+  SynchronizedRef,
+} from "effect";
 import type { Fiber, Schema, Tracer } from "effect";
 
 import {
@@ -9,7 +19,7 @@ import { nameTask } from "../../../../../shared/label-lines.ts";
 import { TASK_TRACE_LABEL_PREFIX } from "../../../../../shared/names-from-package-json.ts";
 import type { WorkerExited } from "../../../../../shared/process-errors.ts";
 import { describeTraceFailure } from "../../../../../shared/report-cause.ts";
-import type { TaskEvent, TaskFiberResult } from "../../../../../shared/rpc.ts";
+import type { TaskDefinition, TaskEvent, TaskFiberResult } from "../../../../../shared/rpc.ts";
 import { isAwaitedTasksFailure } from "../../../../../shared/task-errors.ts";
 import type {
   AwaitedTasksFailure,
@@ -22,6 +32,7 @@ import {
   startTaskSpan,
 } from "../../../../../shared/task-spans.ts";
 import type { findTasksMadeByRootTaskFile } from "../../../shared/find-tasks-made-by-root-task-file.ts";
+import { BrokenTasksFound, TaskMadeInTwoFiles } from "../../../shared/main-thread-errors.ts";
 import type { WorkerTerminatedForAnotherTask } from "../../../shared/main-thread-errors.ts";
 import { printTaskEnd, printTaskStart } from "../../../shared/write-task-output-files.ts";
 import {
@@ -94,7 +105,10 @@ export const makeTaskRun = (initial: {
   >(),
   stop: makeTaskStop(),
   bodyFinishedDeferred: Deferred.makeUnsafe<void>(),
-  cleanupSpan: Ref.makeUnsafe<Tracer.Span | null>(null),
+  cleanupSpan: SynchronizedRef.makeUnsafe<{
+    readonly span: Tracer.Span | null;
+    readonly hasEnded: boolean;
+  }>({ span: null, hasEnded: false }),
   hasExecutionEnded: false,
   hasWorkerEndedTask: false,
   hasPrintedStart: false,
@@ -141,11 +155,8 @@ const formatTaskRunForTrace = (taskRun: {
     Served: () => formatServedForTrace(taskRun.status),
     Passed: () => "passed",
     Failed: () => "failed",
-    Cancelled: () => "cancelled",
+    Cancelled: () => "stopped",
   });
-
-const nameStateOnEndedLine = (state: ReturnType<typeof formatTaskRunForTrace>) =>
-  state === "cancelled" ? "stopped" : state;
 
 const withReadOnlyStatus = (
   taskRun: ReturnType<typeof makeTaskRun>,
@@ -169,16 +180,18 @@ const requireAssignedWorkerId = (taskName: string, status: typeof TaskRunStatus.
 const hasBodyFinished = TaskRunStatus.isAnyOf(["Closed", "Finished"]);
 
 const endCleanupSpan = (taskRun: ReturnType<typeof makeTaskRun>) =>
-  Effect.gen(function* () {
-    const cleanupSpan = yield* Ref.get(taskRun.cleanupSpan);
-    if (cleanupSpan === null) {
-      return;
-    }
-    if (findStopRequestedAt(taskRun.stop.readStage()) !== null) {
-      cleanupSpan.event(STOP_FINISHED_EVENT, yield* Clock.currentTimeNanos, {});
-    }
-    yield* endTaskSpan(cleanupSpan);
-  });
+  SynchronizedRef.updateEffect(taskRun.cleanupSpan, ({ span, hasEnded }) =>
+    Effect.gen(function* () {
+      const isOpen = span !== null && !hasEnded;
+      if (isOpen) {
+        if (findStopRequestedAt(taskRun.stop.readStage()) !== null) {
+          span.event(STOP_FINISHED_EVENT, yield* Clock.currentTimeNanos, {});
+        }
+        yield* endTaskSpan(span);
+      }
+      return { span, hasEnded: true };
+    }),
+  );
 
 const printEndAndEndSpans = (taskName: string, taskRun: ReturnType<typeof makeTaskRun>) =>
   Effect.gen(function* () {
@@ -186,7 +199,7 @@ const printEndAndEndSpans = (taskName: string, taskRun: ReturnType<typeof makeTa
     const endsWithoutClosedLine =
       taskRun.hasPrintedStart && !TaskRunStatus.guards.Closed(taskRun.status);
     if (endsWithoutClosedLine) {
-      yield* printTaskEnd(taskName, nameStateOnEndedLine(state));
+      yield* printTaskEnd(taskName, state);
     }
     yield* endCleanupSpan(taskRun);
     taskRun.taskSpan.attribute(`${TASK_TRACE_LABEL_PREFIX}.state`, state);
@@ -201,6 +214,9 @@ const endTaskRun = (taskName: string, taskRun: ReturnType<typeof makeTaskRun>) =
     taskRun.hasEnded = true;
     return printEndAndEndSpans(taskName, taskRun);
   }).pipe(Effect.uninterruptible);
+
+export const lateRequestKey = (workerId: number, taskName: string, dependencyRequestId: number) =>
+  `${workerId} ${taskName} ${dependencyRequestId}`;
 
 export const makeTaskRunsState = Effect.gen(function* () {
   const discoveredTasksByName: Effect.Success<ReturnType<typeof findTasksMadeByRootTaskFile>> =
@@ -249,8 +265,31 @@ export const makeTaskRunsState = Effect.gen(function* () {
       recordTaskSpanFailure(taskRun.taskSpan, failure);
     }
   };
+  const refusalsByDefinitionFilePair = new Map<string, BrokenTasksFound>();
   return {
     discoveredTasksByName,
+    cancelsOfLateRequests: new Map<string, () => void>(),
+    claimsOfDroppedTasks: new Map<
+      string,
+      {
+        readonly filePath: string | null;
+        readonly expected: typeof TaskDefinition.Type | null;
+      }
+    >(),
+    refusalOfDefinitionFiles: (
+      taskName: string,
+      location: string | undefined,
+      definitionFiles: readonly [string, string],
+    ) => {
+      const definitionFilePair = [taskName, ...definitionFiles.toSorted()].join("\0");
+      const refusal =
+        refusalsByDefinitionFilePair.get(definitionFilePair) ??
+        new BrokenTasksFound({
+          violations: [new TaskMadeInTwoFiles({ taskName, location, definitionFiles })],
+        });
+      refusalsByDefinitionFilePair.set(definitionFilePair, refusal);
+      return refusal;
+    },
     taskNamesWhoseFailureReachedAnAwaitingTask,
     runsByTaskName: taskRunsSeenByCallers,
     taskFibers: yield* FiberSet.make(),
@@ -266,6 +305,11 @@ export const makeTaskRunsState = Effect.gen(function* () {
       });
       taskRunsByName.set(taskName, taskRun);
       return withReadOnlyStatus(taskRun);
+    },
+    dropRecord: (taskName: string, taskRun: ReturnType<typeof withReadOnlyStatus>) => {
+      if (taskRunsByName.get(taskName) === taskRun) {
+        taskRunsByName.delete(taskName);
+      }
     },
     moveTaskRun,
     recordWorkerAssignment: (taskName: string, workerId: number) =>
@@ -388,17 +432,19 @@ export const makeTaskRunsState = Effect.gen(function* () {
         if (taskRun === undefined) {
           return null;
         }
-        const openedCleanupSpan = yield* Ref.get(taskRun.cleanupSpan);
-        if (openedCleanupSpan !== null) {
-          return openedCleanupSpan;
-        }
-        const cleanupSpan = yield* startTaskSpan("cleanup", `cleanup ${taskName}`, {
-          parent: taskRun.taskSpan,
-          attributes: { [`${TASK_TRACE_LABEL_PREFIX}.task`]: taskName },
-          startTime,
+        return yield* SynchronizedRef.modifyEffect(taskRun.cleanupSpan, (state) => {
+          if (state.hasEnded) {
+            return Effect.succeed([null, state] as const);
+          }
+          if (state.span !== null) {
+            return Effect.succeed([state.span, state] as const);
+          }
+          return startTaskSpan("cleanup", `cleanup ${taskName}`, {
+            parent: taskRun.taskSpan,
+            attributes: { [`${TASK_TRACE_LABEL_PREFIX}.task`]: taskName },
+            startTime,
+          }).pipe(Effect.map((span) => [span, { span, hasEnded: false }] as const));
         });
-        yield* Ref.set(taskRun.cleanupSpan, cleanupSpan);
-        return cleanupSpan;
       }),
     recordCleanupFailure: (
       taskName: string,
@@ -406,7 +452,8 @@ export const makeTaskRunsState = Effect.gen(function* () {
     ) =>
       Effect.gen(function* () {
         const taskRun = taskRunsByName.get(taskName);
-        const cleanupSpan = taskRun === undefined ? null : yield* Ref.get(taskRun.cleanupSpan);
+        const cleanupSpan =
+          taskRun === undefined ? null : (yield* SynchronizedRef.get(taskRun.cleanupSpan)).span;
         if (cleanupSpan !== null) {
           recordTaskSpanFailure(cleanupSpan, describeTraceFailure(Cause.fail(failure)));
         }

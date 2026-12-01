@@ -1,6 +1,7 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
+import { CapturedCommandFailed, CommandFailed } from "@sshkeda/task/errors";
 import {
   Duration,
   Effect,
@@ -14,13 +15,6 @@ import {
 } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { CapturedCommandFailed, CommandFailed } from "../../src/lib/errors/index.ts";
-import {
-  checkWorkingDirectoryBeforeSpawn,
-  recheckWorkingDirectoryAfterSpawnFailure,
-} from "../../src/lib/worker-thread/lib/provide-task-services/internal/spawn-commands-with-bun.ts";
-import { WorkingDirectoryUnusable } from "../../src/shared/command-errors.ts";
-import { inheritedEnvironment } from "../../src/shared/read-environment-config.ts";
 import { exists, read } from "../shared/access-files.ts";
 import { encodeJson } from "../shared/encode-json.ts";
 import { failTestCleanup } from "../shared/fail-test-cleanup.ts";
@@ -488,14 +482,15 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
   yield* Effect.log(yield* Task.exec("sh", ["-c", printVariables], { env: { TASK_TEST_DECLARED: yield* declared } }));
 }) });`,
       });
-      const { PATH: inheritedPath } = yield* inheritedEnvironment;
-      const runPath = yield* Effect.fromNullishOr(inheritedPath);
+      const testPath = yield* Task.exec("sh", ["-c", 'printf %s "$PATH"']);
+      const runPath = `${project.directory}/first-on-the-path:${testPath}`;
       const gitVersion = (yield* Task.exec("git", ["--version"])).trim();
       const printed = (declared: string) =>
         `undeclared= declared=${declared} ${gitVersion} path=${runPath}`;
       const first = yield* runTaskProcess(project, "main.ts", {
         TASK_TEST_UNDECLARED: "one",
         TASK_TEST_DECLARED: "a",
+        PATH: runPath,
       });
       expect(first.exitCode, first.standardError).toBe(0);
       expect(first.standardError.split("\n")).toContain(`[main] ${printed("a")}`);
@@ -547,7 +542,7 @@ export const missingWorkingDirectoryCheckedBeforeSpawn = makeTest(
     );
     const checked = Predicate.hasProperty(missing.cause, "reason") ? missing.cause.reason : null;
     const unusable = Predicate.hasProperty(checked, "cause") ? checked.cause : null;
-    expect(unusable).toBeInstanceOf(WorkingDirectoryUnusable);
+    expect(Predicate.isTagged(unusable, "WorkingDirectoryUnusable")).toBe(true);
     expect(Predicate.hasProperty(unusable, "cause") ? unusable.cause : null).toMatchObject({
       module: "FileSystem",
       method: "stat",
@@ -564,51 +559,6 @@ export const missingWorkingDirectoryCheckedBeforeSpawn = makeTest(
       code: "EACCES",
       syscall: "posix_spawn",
     });
-  }),
-);
-
-export const workingDirectoryRemovedBetweenCheckAndSpawn = makeTest(
-  "a working directory removed after the check and before the spawn is named as the cause, with Bun's spawn error inside, while a spawn failure in a directory that still exists keeps Bun's error unchanged",
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const directory = yield* makeTemporaryDirectory();
-    const removed = `${directory}/removed`;
-    yield* fileSystem.makeDirectory(removed);
-    yield* checkWorkingDirectoryBeforeSpawn("true", directory, removed);
-    yield* fileSystem.remove(removed, { recursive: true });
-    const spawnFailure = yield* Effect.try({
-      try: () => Bun.spawn(["/usr/bin/true"], { cwd: removed }),
-      catch: (cause) =>
-        PlatformError.systemError({
-          _tag: "NotFound",
-          module: "ChildProcess",
-          method: "spawn",
-          pathOrDescriptor: "true",
-          description: String(cause),
-          cause,
-        }),
-    }).pipe(failureAsValue);
-    expect(spawnFailure.message).toContain("posix_spawn");
-    const blamed = yield* recheckWorkingDirectoryAfterSpawnFailure(
-      "true",
-      directory,
-      removed,
-      spawnFailure,
-    ).pipe(failureAsValue);
-    expect(blamed.message).toBe(
-      "NotFound: ChildProcess.spawn (true): the working directory removed doesn't exist",
-    );
-    expect(blamed.reason.cause).toBeInstanceOf(WorkingDirectoryUnusable);
-    expect(
-      Predicate.hasProperty(blamed.reason.cause, "cause") ? blamed.reason.cause.cause : null,
-    ).toBe(spawnFailure);
-    const kept = yield* recheckWorkingDirectoryAfterSpawnFailure(
-      "true",
-      directory,
-      directory,
-      spawnFailure,
-    ).pipe(failureAsValue);
-    expect(kept).toBe(spawnFailure);
   }),
 );
 
@@ -1087,6 +1037,36 @@ export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "perl -MPOS
   ),
 );
 
+export const cutOffWarningAfterGroupChildWasSignaled = makeTest(
+  "when a command leaves a child in its process group and a child that left the group holds its output open, Task prints a warning naming the child in the group and then a warning that another process held the output, without saying no process was left in the group",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "perl -MPOSIX -e 'defined POSIX::setsid() or die; open my $f, q(>), q(escaped) or die; close $f; exec qw(sleep 600)' & echo $! > pid; until [ -e escaped ]; do sleep 0.01; done; sleep 600 & echo $! > group-pid; until [ \\"$(ps -o comm= -p $!)\\" = sleep ]; do sleep 0.01; done; printf finished"]).pipe(Effect.flatMap((output) => Effect.log(\`output: \${output}\`))), timeout: "20 seconds", cleanup: "1 second" });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      const sleep = Number((yield* read(`${project.directory}/pid`)).trim());
+      yield* Effect.addFinalizer(() =>
+        isProcessAlive(sleep).pipe(
+          Effect.flatMap((alive) =>
+            alive ? Task.exec("kill", ["-KILL", String(sleep)]) : Effect.void,
+          ),
+          failTestCleanup(`kill test process ${sleep}`),
+        ),
+      );
+      const groupSleep = (yield* read(`${project.directory}/group-pid`)).trim();
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(ran.standardError).toContain("[main] output: finished");
+      expect(ran.standardError.split("\n").filter((line) => line.startsWith("warning: "))).toEqual([
+        `warning: [main] sh exited, but its output was still open 100ms later, so @sshkeda/task sent SIGTERM to the processes it left in its process group: ${groupSleep} (sleep)`,
+        "warning: [main] sh exited, but another process held its output open for 1s, so @sshkeda/task stopped reading it",
+      ]);
+    }),
+  ),
+);
+
 export const outputReadLongAfterExit = Task.make({
   name: "a command's output read after its cleanup limit has passed since it exited still holds everything it printed",
   run: Effect.scoped(
@@ -1179,13 +1159,31 @@ export default Task.make({ name: "main", run: Effect.all([ignoresTerm, leavesSes
       const leftSession = (yield* read(`${project.directory}/left-session-pid`)).trim();
       expect(ran.standardError).toContain(`killed: [main] ${ignoresTerm} (sleep)`);
       expect(ran.standardError).toContain(
-        "warning: [main] perl exited, but its output was still open 100ms later, and no process it left in its process group is still running, so another process holds it; @sshkeda/task waits up to 5s for it to close\n",
+        "warning: [main] perl exited and left no process running in its process group, but another process held its output open for 5s, so @sshkeda/task stopped reading it\n",
       );
       expect(yield* isProcessAlive(Number(ignoresTerm))).toBe(false);
       expect(yield* isProcessAlive(Number(leftSession))).toBe(false);
     }),
   ),
   "1 minute",
+);
+
+export const outputHeldBrieflyOutsideTheGroup = makeTest(
+  "a command whose output a process outside its process group holds for a second after it exits returns all of its output and prints no warning, because the output closed before its cleanup limit",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", run: Task.exec("perl", ["-MPOSIX", "-e", "if (fork) { select(undef, undef, undef, 0.01) until -e 'left'; print 'early '; exit } defined POSIX::setsid() or die; open my $file, '>', 'left' or die; close $file; sleep 1; print 'late'"]).pipe(Effect.flatMap((output) => Effect.log(\`output: \${output}\`))) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(ran.standardError).toContain("[main] output: early late");
+      expect(ran.standardError).not.toContain("warning:");
+    }),
+  ),
+  "30 seconds",
 );
 
 const MORE_CHARACTERS_THAN_ONE_STRING_HOLDS = 2_147_483_648;

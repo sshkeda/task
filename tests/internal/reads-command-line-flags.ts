@@ -627,7 +627,7 @@ export default Task.make({
   ),
 );
 
-const makeWorkerProject = (isolated: boolean) =>
+const makeWorkerProject = (worker: "isolated" | undefined) =>
   makeProject({
     "main.ts": `import { Effect, Schema } from "effect";
 import { Task } from "@sshkeda/task";
@@ -635,7 +635,7 @@ ${RECORD_FLAGS}
 const reader = (name: string) =>
   Task.make({
     name,
-    isolated: ${String(isolated)},
+    ${worker === undefined ? "" : `worker: "${worker}",`}
     flags: Schema.Struct({ stage: Schema.String, retries: Schema.Number }),
     run: (flags) => record(name, flags),
   });
@@ -650,11 +650,11 @@ export const flagsOnWorkers = makeTest(
   "flags reach tasks on a single worker and on many workers",
   Effect.scoped(
     Effect.gen(function* () {
-      for (const [isolated, environment] of [
-        [false, { SSHKEDA_TASK_WORKERS: "1" }],
-        [true, {}],
+      for (const [worker, environment] of [
+        [undefined, { SSHKEDA_TASK_WORKERS: "1" }],
+        ["isolated", {}],
       ] as const) {
-        const project = yield* makeWorkerProject(isolated);
+        const project = yield* makeWorkerProject(worker);
         const ran = yield* runMainWithArguments(
           project,
           ["--stage", "prod", "--retries=3"],

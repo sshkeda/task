@@ -4,9 +4,10 @@ import { Effect } from "effect";
 
 import { exists, read, write } from "../shared/access-files.ts";
 import { FAILURE_EXIT_CODE, USAGE_ERROR_EXIT_CODE } from "../shared/exit-codes-of-failures.ts";
+import { readStartedLines } from "../shared/find-task-file-names.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
-import { withSecondsNamed } from "../shared/name-output-files.ts";
+import { findRunDirectoryPath, withSecondsNamed } from "../shared/name-output-files.ts";
 import { runMainWithArguments } from "../shared/run-main-with-arguments.ts";
 import { startTaskProcess } from "../shared/run-task-processes.ts";
 
@@ -70,12 +71,12 @@ export const namedTasks = makeTest(
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({ "main.ts": CI_FILE });
-      const ran = yield* runMainWithArguments(project, ["test B", "lint", "test B"], {
-        SSHKEDA_TASK_LOG: "debug",
-      });
+      const ran = yield* runMainWithArguments(project, ["test B", "lint", "test B"]);
       expect(ran.exitCode, ran.standardError).toBe(0);
       const lines = withSecondsNamed(ran.standardError).split("\n");
-      const started = lines.filter((line) => line.startsWith("started: "));
+      const started = (yield* readStartedLines(findRunDirectoryPath(ran.standardError) ?? "")).map(
+        (line) => withSecondsNamed(line),
+      );
       expect(started[0]).toBe("started: [main.ts], <seconds>, 1.output");
       expect(
         started
@@ -95,14 +96,14 @@ export const repeatedTaskName = makeTest(
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({ "main.ts": CI_FILE });
-      const ran = yield* runMainWithArguments(project, ["build", "build"], {
-        SSHKEDA_TASK_LOG: "debug",
-      });
+      const ran = yield* runMainWithArguments(project, ["build", "build"]);
       expect(ran.exitCode, ran.standardError).toBe(0);
       const lines = withSecondsNamed(ran.standardError).split("\n");
-      expect(lines.filter((line) => line.startsWith("started: "))).toEqual([
-        "started: [build], <seconds>, 1.output",
-      ]);
+      expect(
+        (yield* readStartedLines(findRunDirectoryPath(ran.standardError) ?? "")).map((line) =>
+          withSecondsNamed(line),
+        ),
+      ).toEqual(["started: [build], <seconds>, 1.output"]);
       expect(lines.filter((line) => line.startsWith("passed: "))).toEqual([
         "passed: 1 task, <seconds>",
       ]);

@@ -1,25 +1,18 @@
-import {
-  Cause,
-  Array as Arrays,
-  Clock,
-  Deferred,
-  Effect,
-  Exit,
-  Schema,
-  Stream,
-  Fiber,
-} from "effect";
+import { Cause, Array as Arrays, Clock, Effect, Exit, Schema, Fiber } from "effect";
 
 import { formatSeconds } from "../../../shared/format-seconds.ts";
 import { dieOnInvariantFailure } from "../../../shared/invariant-errors.ts";
 import { labelLine, nameTask } from "../../../shared/label-lines.ts";
 import { TASK_TRACE_LABEL_PREFIX } from "../../../shared/names-from-package-json.ts";
-import { offerLines, readLastStandardErrorWrite } from "../../../shared/print-to-standard-error.ts";
+import {
+  offerLineList,
+  readLastStandardErrorWrite,
+} from "../../../shared/print-to-standard-error.ts";
 import { availableParallelism } from "../../../shared/read-environment-config.ts";
 import { TaskBodyFailed } from "../../../shared/task-errors.ts";
 import { endTaskSpan } from "../../../shared/task-spans.ts";
 import { TaskRuns } from "../lib/run-tasks-on-workers/index.ts";
-import { failRun, failRunOnFailure } from "../shared/fail-run.ts";
+import { failRun } from "../shared/fail-run.ts";
 import {
   NoTaskStarted,
   RootTaskWorkingDirectoryUnavailable,
@@ -28,49 +21,12 @@ import {
   UnawaitedTasksFailed,
 } from "../shared/main-thread-errors.ts";
 import { DiscoveredTasks } from "../shared/provide-discovered-tasks.ts";
-import { ProcessGroups } from "../shared/provide-process-groups.ts";
 import { RunRootTaskConfig } from "../shared/provide-run-root-task-config.ts";
 import { StopState } from "../shared/provide-stop-state.ts";
-import { WorkerPool } from "../shared/provide-worker-pool.ts";
 import { readTerminalCommands } from "../shared/track-terminal-commands.ts";
 import { TaskOutputFiles } from "../shared/write-task-output-files.ts";
 import { decideNoTaskStarted } from "./decide-no-task-started.ts";
 import { formatRunningLine, printRunningLinesWhileQuiet } from "./print-running-lines.ts";
-
-const stopEverythingStarted = Effect.fn(function* (workerEventHandlingFiber: Fiber.Fiber<void>) {
-  const shutdown = yield* StopState;
-  const taskRuns = yield* TaskRuns;
-  const workerPool = yield* WorkerPool;
-  yield* taskRuns.stopAll.pipe(Effect.raceFirst(shutdown.awaitForcedStop));
-  const processGroups = yield* ProcessGroups;
-  const killAllProcessGroups = shutdown.isForced.pipe(
-    Effect.flatMap(processGroups.killAll),
-    failRunOnFailure(taskRuns.markFailed),
-  );
-  const finalizerCommandsWouldEndUnreportedWithTheirWorkers = yield* shutdown.isForced;
-  if (finalizerCommandsWouldEndUnreportedWithTheirWorkers) {
-    yield* workerPool.awaitPostedBodyStartsHandled;
-    const cutOffTaskNames = yield* taskRuns.findTaskNamesStillInBodyOrCleanup;
-    yield* workerPool.terminateAllWorkers;
-    yield* killAllProcessGroups;
-    yield* taskRuns.reportStopsCutOff(cutOffTaskNames);
-  }
-  yield* workerPool.requestExitOfAllWorkers;
-  const workersGone = yield* Deferred.make<false>();
-  yield* Effect.all(
-    [
-      workerPool.awaitWorkerShutdown.pipe(Effect.ensuring(Deferred.succeed(workersGone, false))),
-      Effect.raceFirst(
-        shutdown.awaitForcedStop.pipe(Effect.as(true)),
-        Deferred.await(workersGone),
-      ).pipe(Effect.flatMap((forced) => (forced ? killAllProcessGroups : Effect.void))),
-    ],
-    { concurrency: "unbounded", discard: true },
-  );
-  yield* killAllProcessGroups;
-  yield* Fiber.await(workerEventHandlingFiber);
-  return yield* shutdown.outcome;
-});
 
 const isStopRequested = Schema.is(StopRequested);
 
@@ -79,6 +35,8 @@ const isTaskBodyFailed = Schema.is(TaskBodyFailed);
 const LARGEST_PROCESS_EXIT_CODE = 255;
 
 const MOST_NAMED_TASKS = 3;
+
+const BYTES_PER_KILOBYTE = 1024;
 
 const countTasks = (count: number) => `${count} ${count === 1 ? "task" : "tasks"}`;
 
@@ -132,7 +90,7 @@ export const formatSummaryLine = (run: {
 
 const exitCodeOfRunEndingFailure = (
   runEndingFailure:
-    | Effect.Success<ReturnType<typeof stopEverythingStarted>>
+    | Effect.Success<ReturnType<TaskRuns["Service"]["endRun"]>>
     | NoTaskStarted
     | TasksNeverRan
     | UnawaitedTasksFailed
@@ -157,18 +115,6 @@ const exitCodeOfRunEndingFailure = (
   return isFailedCommandExitCodeUsable ? failedCommandExitCode : 1;
 };
 
-export const handleWorkerEventsAsTheyArrive = Effect.gen(function* () {
-  const workerPool = yield* WorkerPool;
-  const taskRuns = yield* TaskRuns;
-  yield* workerPool.events.pipe(
-    Stream.groupByKey((workerEvent) => workerEvent.workerId),
-    Stream.mapEffect(([, events]) => Stream.runForEachArray(events, taskRuns.handleWorkerEvents), {
-      concurrency: "unbounded",
-    }),
-    Stream.runDrain,
-  );
-});
-
 export const runRootTaskFiber = Effect.gen(function* () {
   const runRootTaskConfig = yield* RunRootTaskConfig;
   const { rootTaskName } = runRootTaskConfig;
@@ -177,13 +123,12 @@ export const runRootTaskFiber = Effect.gen(function* () {
   );
   const shutdown = yield* StopState;
   const discoveredTasks = yield* DiscoveredTasks;
-  const workerPool = yield* WorkerPool;
   const taskRuns = yield* TaskRuns;
   if (discoveredTasks.brokenTasks !== null) {
     yield* shutdown.recordRunFailure(discoveredTasks.brokenTasks);
     yield* failRun(discoveredTasks.brokenTasks, taskRuns.markFailed);
   }
-  const workerEventHandlingFiber = yield* handleWorkerEventsAsTheyArrive.pipe(
+  const workerEventHandlingFiber = yield* taskRuns.handleWorkerEventsAsTheyArrive.pipe(
     Effect.withParentSpan(runSpan),
     Effect.forkScoped,
   );
@@ -198,10 +143,9 @@ export const runRootTaskFiber = Effect.gen(function* () {
           runMilliseconds: nowMilliseconds - runRootTaskConfig.runStartedAtMilliseconds,
         });
       }),
-    print: (line) => offerLines("status", line),
+    print: (lines) => offerLineList("status", lines),
   }).pipe(Effect.forkScoped);
   if (discoveredTasks.tasksByName !== null) {
-    yield* taskRuns.registerDiscoveredTasks(discoveredTasks.tasksByName);
     yield* Effect.gen(function* () {
       yield* Effect.try({
         try: () => {
@@ -225,7 +169,7 @@ export const runRootTaskFiber = Effect.gen(function* () {
   }
 
   yield* Fiber.interrupt(runningLinesFiber);
-  const failure = yield* stopEverythingStarted(workerEventHandlingFiber);
+  const failure = yield* taskRuns.endRun(workerEventHandlingFiber);
   const taskRunCounts = yield* taskRuns.counts;
   const elapsedMilliseconds =
     (yield* Clock.currentTimeMillis) - runRootTaskConfig.runStartedAtMilliseconds;
@@ -272,9 +216,11 @@ export const runRootTaskFiber = Effect.gen(function* () {
   for (const [key, value] of Object.entries({
     "process.exit.code": exitCode,
     [`${TASK_TRACE_LABEL_PREFIX}.elapsed.milliseconds`]: elapsedMilliseconds,
-    [`${TASK_TRACE_LABEL_PREFIX}.workers.started`]: yield* workerPool.startedWorkerCount,
+    [`${TASK_TRACE_LABEL_PREFIX}.workers.started`]: taskRunCounts.startedWorkerCount,
     [`${TASK_TRACE_LABEL_PREFIX}.workers.limit`]: runRootTaskConfig.workerCount,
     [`${TASK_TRACE_LABEL_PREFIX}.workers.available`]: yield* availableParallelism,
+    [`${TASK_TRACE_LABEL_PREFIX}.memory.peak_bytes`]:
+      process.resourceUsage().maxRSS * BYTES_PER_KILOBYTE,
   })) {
     runSpan.attribute(key, value);
   }

@@ -354,14 +354,14 @@ export default Task.make({ name: "main", run: freezer });`,
   ),
 );
 
-const makeServerWithEndlessCleanup = (isolated: boolean) =>
+const makeServerWithEndlessCleanup = (worker: "isolated" | undefined) =>
   makeProject({
     "main.ts": `import { Effect } from "effect";
 import { Task } from "@sshkeda/task";
 import { TaskError } from "@sshkeda/task/errors";
 const server = Task.make({
   name: "server",
-  isolated: ${String(isolated)},
+  ${worker === undefined ? "" : `worker: "${worker}",`}
   run: Effect.gen(function* () {
     yield* Effect.addFinalizer(() => Effect.never);
     return yield* Task.serve("up");
@@ -379,14 +379,14 @@ export const terminatedAtShutdownStillEndsItsTasks = makeTest(
   "a shared or isolated worker terminated at the end of the run because it did not exit in time still ends the serving task left on it, so that task prints closed",
   Effect.scoped(
     Effect.gen(function* () {
-      for (const isolated of [false, true]) {
-        const project = yield* makeServerWithEndlessCleanup(isolated);
+      for (const worker of [undefined, "isolated"] satisfies readonly ("isolated" | undefined)[]) {
+        const project = yield* makeServerWithEndlessCleanup(worker);
         const ran = yield* runTaskProcess(project, "main.ts");
         expect(ran.exitCode).toBe(1);
         expect(ran.standardError).toContain(
           "\nerror: [server] main.ts:4:21: TaskCleanupTimedOut: its cleanup did not finish within 1s, so the run stopped waiting for it\n",
         );
-        expect(ran.standardError, `isolated: ${String(isolated)}`).toContain("closed: [server]\n");
+        expect(ran.standardError, `worker: ${String(worker)}`).toContain("closed: [server]\n");
         const [trace] = yield* readTraces(yield* readProjectRunsDirectory(project, ran));
         expect(
           (trace?.logs ?? []).some(
@@ -508,7 +508,7 @@ if (isMainThread) {
   const unreadable = Object.defineProperty(new Error(), "message", { get() { throw new Error("unreadable"); } });
   Worker.prototype.terminate = () => Promise.reject(process.env.UNREADABLE_REFUSAL === "1" ? unreadable : new Error("terminate refused"));
 }
-export const waiter = Task.make({ name: "waiter", run: Effect.sync(() => { while (true) {} }), timeout: "1 second", cleanup: "1 second", isolated: true });
+export const waiter = Task.make({ name: "waiter", run: Effect.sync(() => { while (true) {} }), timeout: "1 second", cleanup: "1 second", worker: "isolated" });
 export default Task.make({ name: "main", run: Effect.asVoid(Task.allSettled([waiter])) });`,
       });
       const ran = yield* runTaskProcess(project, "main.ts");
@@ -537,7 +537,7 @@ import { Task } from "@sshkeda/task";
 if (isMainThread && process.env.REJECT_TERMINATION === "1") {
   Worker.prototype.terminate = () => Bun.sleep(2500).then(() => { throw new Error("terminate refused late"); });
 }
-export default Task.make({ name: "main", isolated: true, run: Effect.sync(() => {
+export default Task.make({ name: "main", worker: "isolated", run: Effect.sync(() => {
   process.once("exit", () => { Bun.sleepSync(6000); });
 }) });`,
       });

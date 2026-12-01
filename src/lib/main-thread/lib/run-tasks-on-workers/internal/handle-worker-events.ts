@@ -19,20 +19,23 @@ import { labelLine, labelLines } from "../../../../../shared/label-lines.ts";
 import { printLine } from "../../../../../shared/print-to-standard-error.ts";
 import { WorkerExited } from "../../../../../shared/process-errors.ts";
 import { TaskFiberResult, WorkerLine } from "../../../../../shared/rpc.ts";
-import type { TaskMadeInBody } from "../../../../../shared/rpc.ts";
 import {
   TaskCleanupFailed,
   ServedTaskFailed,
   TaskBodyFailed,
 } from "../../../../../shared/task-errors.ts";
-import type { AwaitedTasksFailure, TaskRequestFailure } from "../../../../../shared/task-errors.ts";
+import type {
+  AnsweredTaskRequestFailure,
+  AwaitedTasksFailure,
+} from "../../../../../shared/task-errors.ts";
 import { WorkerEnding } from "../../../shared/define-worker-stage.ts";
 import { failRun, failTask } from "../../../shared/fail-run.ts";
 import { WorkerTerminatedForAnotherTask } from "../../../shared/main-thread-errors.ts";
-import { ProcessGroups } from "../../../shared/provide-process-groups.ts";
+import type { ProcessGroups } from "../../../shared/provide-process-groups.ts";
 import { RunRootTaskConfig } from "../../../shared/provide-run-root-task-config.ts";
 import { StopState } from "../../../shared/provide-stop-state.ts";
-import { FromWorker, WorkerEvent, WorkerPool } from "../../../shared/provide-worker-pool.ts";
+import { FromWorker, WorkerEvent } from "../../../shared/provide-worker-pool.ts";
+import type { WorkerPool } from "../../../shared/provide-worker-pool.ts";
 import { reportFailure } from "../../../shared/report-task-failure.ts";
 import {
   addStackFrames,
@@ -45,30 +48,28 @@ import {
   settleHeldOutput,
 } from "../../../shared/write-task-output-files.ts";
 import { TraceFile } from "../../../shared/write-trace-file.ts";
-import { findAssignedWorkerId, isUnfinishedOnWorker } from "../shared/define-task-run-state.ts";
+import {
+  findAssignedWorkerId,
+  isUnfinishedOnWorker,
+  lateRequestKey,
+} from "../shared/define-task-run-state.ts";
 import type { makeTaskRunsState } from "../shared/define-task-run-state.ts";
 import { isEndedByTheRun, TaskRunEvent, TaskRunOutcome } from "../shared/define-task-run-status.ts";
 import { TaskStopEvent } from "../shared/define-task-stop-stage.ts";
+import { refuseOnAWorker } from "../shared/refuse-task-made-in-two-files.ts";
 
 const sendDependencyResultToWorker = Effect.fn(function* (
-  taskRunsState: Effect.Success<typeof makeTaskRunsState>,
-  requestDependencyTaskResult: (
-    dependencyTaskName: string,
-    requestingTaskName: string,
-    dependencyTaskFilePath: string | null,
-    dependencyTaskMadeInBody: typeof TaskMadeInBody.Type | null,
-  ) => Effect.Effect<Schema.Json | undefined, typeof TaskRequestFailure.Type>,
+  requestingTaskRun: NonNullable<
+    ReturnType<Effect.Success<typeof makeTaskRunsState>["runsByTaskName"]["get"]>
+  >,
+  awaitDependencyResult: Effect.Effect<
+    Schema.Json | undefined,
+    typeof AnsweredTaskRequestFailure.Type
+  >,
   messageFromWorker: typeof FromWorker.cases.TaskFiberRequestedTask.Type,
+  workers: Pick<WorkerPool["Service"], "answerDependencyRequest">,
 ) {
-  const requestingTaskRun = yield* Effect.fromNullishOr(
-    taskRunsState.runsByTaskName.get(messageFromWorker.taskName),
-  ).pipe(dieOnInvariantFailure("task requests", "a task that requests another task has a run"));
-  const answer = yield* requestDependencyTaskResult(
-    messageFromWorker.dependencyTaskName,
-    messageFromWorker.taskName,
-    messageFromWorker.dependencyTaskFilePath,
-    messageFromWorker.dependencyTaskMadeInBody,
-  ).pipe(
+  const answer = yield* awaitDependencyResult.pipe(
     Effect.exit,
     Effect.tap((dependencyExit) => {
       const dependencyWasStopped =
@@ -87,7 +88,7 @@ const sendDependencyResultToWorker = Effect.fn(function* (
     return;
   }
 
-  yield* (yield* WorkerPool).answerDependencyRequest(messageFromWorker.dependencyRequestId, answer);
+  yield* workers.answerDependencyRequest(messageFromWorker.dependencyRequestId, answer);
 });
 
 const isTaskBodyFailed = Schema.is(TaskBodyFailed);
@@ -227,6 +228,7 @@ const endTask = Effect.fn(function* (
     Effect.Success<ReturnType<typeof bodyEnding>>,
     Effect.Error<ReturnType<typeof bodyEnding>>
   >,
+  workers: Pick<WorkerPool["Service"], "recordTaskEnded">,
 ) {
   const action = yield* taskRunsState.moveTaskRun(taskName, TaskRunEvent.cases.End.make({}));
   if (action === "ignored") {
@@ -250,7 +252,7 @@ const endTask = Effect.fn(function* (
   const taskRun = taskRunsState.runsByTaskName.get(taskName);
   const workerId = taskRun === undefined ? null : findAssignedWorkerId(taskRun.status);
   if (workerId !== null) {
-    yield* WorkerPool.use((workerPool) => workerPool.recordTaskEnded(workerId));
+    yield* Effect.suspend(() => workers.recordTaskEnded(workerId));
   }
   yield* taskRunsState.endTaskSpanAfterWorker(taskName);
 });
@@ -259,12 +261,18 @@ const failTasksOnWorker = Effect.fn(function* (
   taskRunsState: Effect.Success<typeof makeTaskRunsState>,
   taskNames: readonly string[],
   makeFailure: (taskName: string) => WorkerExited | WorkerTerminatedForAnotherTask,
+  {
+    workers,
+    processes: processGroups,
+  }: {
+    readonly workers: Pick<WorkerPool["Service"], "recordTaskEnded">;
+    readonly processes: Pick<ProcessGroups["Service"], "killForTask">;
+  },
 ) {
-  const processGroups = yield* ProcessGroups;
   yield* Effect.forEach(taskNames, processGroups.killForTask, { discard: true });
   yield* Effect.forEach(
     taskNames,
-    (taskName) => endTask(taskRunsState, taskName, Exit.fail(makeFailure(taskName))),
+    (taskName) => endTask(taskRunsState, taskName, Exit.fail(makeFailure(taskName)), workers),
     { discard: true },
   );
 });
@@ -272,7 +280,15 @@ const failTasksOnWorker = Effect.fn(function* (
 const endTasksOfExitedWorker = Effect.fn(function* (
   taskRunsState: Effect.Success<typeof makeTaskRunsState>,
   workerEvent: typeof WorkerEvent.cases.ExitedWithCode.Type,
+  ports: {
+    readonly workers: Pick<
+      WorkerPool["Service"],
+      "failPendingWorkerReservations" | "recordTaskEnded"
+    >;
+    readonly processes: Pick<ProcessGroups["Service"], "killForTask">;
+  },
 ) {
+  yield* Effect.suspend(() => ports.workers.failPendingWorkerReservations(workerEvent.workerId));
   const unfinishedTaskNames = [...taskRunsState.runsByTaskName]
     .filter(([, taskRun]) => isUnfinishedOnWorker(taskRun, workerEvent.workerId))
     .map(([taskName]) => taskName);
@@ -282,9 +298,11 @@ const endTasksOfExitedWorker = Effect.fn(function* (
     uncaughtError: workerEvent.uncaughtError,
   };
   const stopTasks = (taskNames: readonly string[]) =>
-    Effect.forEach(taskNames, (taskName) => endTask(taskRunsState, taskName, Exit.interrupt()), {
-      discard: true,
-    });
+    Effect.forEach(
+      taskNames,
+      (taskName) => endTask(taskRunsState, taskName, Exit.interrupt(), ports.workers),
+      { discard: true },
+    );
   yield* WorkerEnding.match(workerEvent.ending, {
     Crashed: () =>
       unfinishedTaskNames.length === 0
@@ -293,6 +311,7 @@ const endTasksOfExitedWorker = Effect.fn(function* (
             taskRunsState,
             unfinishedTaskNames,
             (taskName) => new WorkerExited({ taskName, ...workerExit }),
+            ports,
           ),
     ExitedOnRequest: () => stopTasks(unfinishedTaskNames),
     Terminated: ({ terminatingTaskName }) =>
@@ -302,6 +321,7 @@ const endTasksOfExitedWorker = Effect.fn(function* (
             taskRunsState,
             unfinishedTaskNames.filter((taskName) => taskName !== terminatingTaskName),
             (taskName) => new WorkerTerminatedForAnotherTask({ taskName, terminatingTaskName }),
+            ports,
           ).pipe(
             Effect.andThen(
               stopTasks(unfinishedTaskNames.filter((taskName) => taskName === terminatingTaskName)),
@@ -312,14 +332,40 @@ const endTasksOfExitedWorker = Effect.fn(function* (
 
 const onMessageAboutTask = Effect.fn(function* (
   taskRunsState: Effect.Success<typeof makeTaskRunsState>,
-  requestDependencyTaskResult: Parameters<typeof sendDependencyResultToWorker>[1],
+  prepareDependencyRequest: (
+    requested: typeof FromWorker.cases.TaskFiberRequestedTask.Type,
+    workerId: number,
+  ) => Effect.Effect<{
+    readonly awaitResult: Effect.Effect<
+      Schema.Json | undefined,
+      typeof AnsweredTaskRequestFailure.Type
+    >;
+    readonly endRequest?: () => void;
+  }>,
+  workerId: number,
   messageFromWorker: Exclude<
     typeof FromWorker.Type,
     | typeof FromWorker.cases.StandardErrorLineRequested.Type
     | typeof FromWorker.cases.TraceLogRecordRequested.Type
   >,
+  {
+    workers,
+    processes: processGroups,
+  }: {
+    readonly workers: Pick<
+      WorkerPool["Service"],
+      | "acknowledgeProcessRecorded"
+      | "answerDependencyRequest"
+      | "answerReportClaim"
+      | "answerStandardInputRead"
+      | "recordTaskEnded"
+    >;
+    readonly processes: Pick<
+      ProcessGroups["Service"],
+      "claimProcessesToReport" | "record" | "recordLeaderExit"
+    >;
+  },
 ) {
-  const processGroups = yield* ProcessGroups;
   const clock = yield* Clock.Clock;
   const taskRun = yield* Effect.fromNullishOr(
     taskRunsState.runsByTaskName.get(messageFromWorker.taskName),
@@ -338,20 +384,18 @@ const onMessageAboutTask = Effect.fn(function* (
             processGroups.record(started.processId, started.taskName, started.startTime),
           ),
           Effect.andThen(
-            WorkerPool.use((workerPool) => workerPool.acknowledgeProcessRecorded(started.recordId)),
+            Effect.suspend(() => workers.acknowledgeProcessRecorded(started.recordId)),
           ),
         ),
-      TaskFiberProcessLeaderExited: (exited) =>
+      TaskFiberProcessExited: (exited) =>
         Effect.sync(() => {
           taskRun.runningCommandsById.delete(`process ${exited.processId}`);
-        }).pipe(
-          Effect.andThen(
-            processGroups.recordLeaderExit(
-              exited.processId,
-              exited.taskName,
-              exited.membersAtLeaderExit,
-            ),
-          ),
+        }),
+      TaskFiberProcessLeaderExited: (exited) =>
+        processGroups.recordLeaderExit(
+          exited.processId,
+          exited.taskName,
+          exited.membersAtLeaderExit,
         ),
       TaskFiberStartedTerminalCommand: (started) =>
         Effect.sync(() => {
@@ -370,9 +414,7 @@ const onMessageAboutTask = Effect.fn(function* (
           .claimProcessesToReport(claiming.processes)
           .pipe(
             Effect.flatMap((claimed) =>
-              WorkerPool.use((workerPool) =>
-                workerPool.answerReportClaim(claiming.claimId, claimed),
-              ),
+              Effect.suspend(() => workers.answerReportClaim(claiming.claimId, claimed)),
             ),
           ),
       TaskFiberLoading: () =>
@@ -387,36 +429,37 @@ const onMessageAboutTask = Effect.fn(function* (
       TaskFiberStartedCleanUp: () => taskRun.stop.move(TaskStopEvent.cases.StartCleanup.make({})),
       TaskFiberStoppedBeforeBody: () =>
         taskRun.stop.move(TaskStopEvent.cases.StopBeforeBody.make({})),
-      TaskFiberRequestedTask: (requested) => {
-        taskRun.bodyRequestedTaskNames.add(requested.dependencyTaskName);
-        taskRun.dependencyRequestIdsAwaitingAnswer.add(requested.dependencyRequestId);
-        return FiberSet.run(
-          taskRunsState.taskFibers,
-          sendDependencyResultToWorker(taskRunsState, requestDependencyTaskResult, requested),
-          { startImmediately: false },
-        ).pipe(
-          Effect.flatMap((requestFiber) =>
-            Effect.sync(() => {
-              taskRun.requestFibersByDependencyRequestId.set(
-                requested.dependencyRequestId,
-                requestFiber,
-              );
-              requestFiber.addObserver(() => {
-                taskRun.requestFibersByDependencyRequestId.delete(requested.dependencyRequestId);
-                taskRunsState.refreshBodyClocks(
-                  requested.taskName,
-                  clock.currentTimeMillisUnsafe(),
+      TaskFiberRequestedTask: (requested) =>
+        Effect.gen(function* () {
+          taskRun.bodyRequestedTaskNames.add(requested.dependencyTaskName);
+          taskRun.dependencyRequestIdsAwaitingAnswer.add(requested.dependencyRequestId);
+          const { awaitResult, endRequest } = yield* prepareDependencyRequest(requested, workerId);
+          yield* FiberSet.run(
+            taskRunsState.taskFibers,
+            sendDependencyResultToWorker(taskRun, awaitResult, requested, workers),
+            { startImmediately: false },
+          ).pipe(
+            Effect.flatMap((requestFiber) =>
+              Effect.sync(() => {
+                taskRun.requestFibersByDependencyRequestId.set(
+                  requested.dependencyRequestId,
+                  requestFiber,
                 );
-              });
-            }),
-          ),
-        );
-      },
+                requestFiber.addObserver(() => {
+                  endRequest?.();
+                  taskRun.requestFibersByDependencyRequestId.delete(requested.dependencyRequestId);
+                  taskRunsState.refreshBodyClocks(
+                    requested.taskName,
+                    clock.currentTimeMillisUnsafe(),
+                  );
+                });
+              }),
+            ),
+          );
+        }),
       TaskFiberRequestedStandardInput: (requested) =>
         taskRunsState.rootTaskStandardInput.answerNextRead(requested.taskName, (read) =>
-          WorkerPool.use((workerPool) =>
-            workerPool.answerStandardInputRead(requested.readId, read),
-          ),
+          Effect.suspend(() => workers.answerStandardInputRead(requested.readId, read)),
         ),
       TaskFiberReceivedAwaitedFailure: (received) =>
         Effect.sync(() => {
@@ -427,7 +470,15 @@ const onMessageAboutTask = Effect.fn(function* (
         const requestFiber = taskRun.requestFibersByDependencyRequestId.get(
           cancelled.dependencyRequestId,
         );
-        return requestFiber === undefined ? Effect.void : Fiber.interrupt(requestFiber);
+        return (requestFiber === undefined ? Effect.void : Fiber.interrupt(requestFiber)).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              taskRunsState.cancelsOfLateRequests.get(
+                lateRequestKey(workerId, cancelled.taskName, cancelled.dependencyRequestId),
+              )?.();
+            }),
+          ),
+        );
       },
       TaskFiberFailedBeforeCleanup: (failed) =>
         Effect.gen(function* () {
@@ -460,23 +511,45 @@ const onMessageAboutTask = Effect.fn(function* (
       TaskFiberEnded: (ended) =>
         keepStackFramesOf(ended.taskName, ended.result).pipe(
           Effect.andThen(Effect.exit(bodyEnding(ended.taskName, ended.result))),
-          Effect.flatMap((ending) => endTask(taskRunsState, messageFromWorker.taskName, ending)),
+          Effect.flatMap((ending) => {
+            const refusedAsMadeIn = isFailedResult(ended.result)
+              ? ended.result.refusedAsMadeIn
+              : undefined;
+            const failure = Exit.findErrorOption(ending);
+            const endsTask = endTask(taskRunsState, messageFromWorker.taskName, ending, workers);
+            const isRefusedAsMadeInTwoFiles =
+              refusedAsMadeIn !== undefined && Option.isSome(failure);
+            return isRefusedAsMadeInTwoFiles
+              ? refuseOnAWorker(
+                  taskRunsState,
+                  ended.taskName,
+                  failure.value,
+                  refusedAsMadeIn.location,
+                  refusedAsMadeIn.definitionFiles,
+                  endsTask,
+                )
+              : endsTask;
+          }),
         ),
     }),
   );
   taskRunsState.refreshBodyClocks(messageFromWorker.taskName, yield* Clock.currentTimeMillis);
 });
 
-const printWorkerLine = (workerId: number, line: typeof WorkerLine.Type) =>
+const printWorkerLine = (
+  workerId: number,
+  line: typeof WorkerLine.Type,
+  workers: Pick<WorkerPool["Service"], "releaseTaskOutputBytes">,
+) =>
   WorkerLine.match(line, {
     Logged: ({ taskName, text }) => printTaskOutputs(taskName, [text]),
     StreamWrote: ({ taskName, streamId, pieces, heldBytes, printedTo }) =>
-      WorkerPool.use((workerPool) =>
+      Effect.suspend(() =>
         printStreamOutput(
           taskName,
           streamId,
           pieces,
-          workerPool.releaseTaskOutputBytes(workerId, heldBytes),
+          workers.releaseTaskOutputBytes(workerId, heldBytes),
           printedTo,
         ),
       ),
@@ -491,13 +564,14 @@ const printWorkerLine = (workerId: number, line: typeof WorkerLine.Type) =>
 const printLoggedLine = (
   workerId: number,
   requested: typeof FromWorker.cases.StandardErrorLineRequested.Type,
+  workers: Pick<WorkerPool["Service"], "releaseTaskOutputBytes">,
 ) =>
   Effect.gen(function* () {
     const traceFile = yield* TraceFile;
     if (requested.traceLogRecordJson !== undefined) {
       traceFile.writeWorkerLogRecord(requested.traceLogRecordJson);
     }
-    return yield* printWorkerLine(workerId, requested.line);
+    return yield* printWorkerLine(workerId, requested.line, workers);
   });
 
 const isMessageReceived = WorkerEvent.isAnyOf(["MessageReceived"]);
@@ -616,10 +690,10 @@ const writeTraceRecordsOf = (
 const printStreamWrites = (
   workerId: number,
   writes: readonly NonNullable<ReturnType<typeof streamWriteOf>>[],
+  workers: Pick<WorkerPool["Service"], "releaseTaskOutputBytes">,
 ) =>
   Effect.gen(function* () {
     writeTraceRecordsOf(yield* TraceFile, writes);
-    const workerPool = yield* WorkerPool;
     yield* printStreamOutputs(
       writes.map((write) => ({
         taskName: write.taskName,
@@ -627,7 +701,7 @@ const printStreamWrites = (
         pieces: write.pieces,
         printedTo: write.printedTo,
       })),
-      workerPool.releaseTaskOutputBytes(
+      workers.releaseTaskOutputBytes(
         workerId,
         writes.reduce((heldBytes, write) => heldBytes + write.heldBytes, 0),
       ),
@@ -636,21 +710,42 @@ const printStreamWrites = (
 
 const handleMessageOrExit = Effect.fn(function* (
   taskRunsState: Effect.Success<typeof makeTaskRunsState>,
-  requestDependencyTaskResult: Parameters<typeof sendDependencyResultToWorker>[1],
+  prepareDependencyRequest: Parameters<typeof onMessageAboutTask>[1],
+  ports: {
+    readonly workers: Pick<
+      WorkerPool["Service"],
+      | "acknowledgeProcessRecorded"
+      | "answerDependencyRequest"
+      | "answerReportClaim"
+      | "answerStandardInputRead"
+      | "failPendingWorkerReservations"
+      | "recordBodyStartHandled"
+      | "recordTaskEnded"
+      | "releaseTaskOutputBytes"
+    >;
+    readonly processes: Pick<
+      ProcessGroups["Service"],
+      "claimProcessesToReport" | "killForTask" | "record" | "recordLeaderExit"
+    >;
+  },
   workerEvent: typeof WorkerEvent.Type,
 ) {
   if (isConsoleLineWrittenEvent(workerEvent)) {
-    return yield* printStreamWrites(workerEvent.workerId, [
-      {
-        ...workerEvent,
-        printedTo: "terminal and file" as const,
-        traceLogRecordJson: undefined,
-        isConsoleLine: true,
-      },
-    ]);
+    return yield* printStreamWrites(
+      workerEvent.workerId,
+      [
+        {
+          ...workerEvent,
+          printedTo: "terminal and file" as const,
+          traceLogRecordJson: undefined,
+          isConsoleLine: true,
+        },
+      ],
+      ports.workers,
+    );
   }
   if (isExitedWithCode(workerEvent)) {
-    return yield* endTasksOfExitedWorker(taskRunsState, workerEvent);
+    return yield* endTasksOfExitedWorker(taskRunsState, workerEvent, ports);
   }
   if (isMessageUnreadable(workerEvent)) {
     return yield* Effect.die(
@@ -663,41 +758,45 @@ const handleMessageOrExit = Effect.fn(function* (
   }
   const messageFromWorker = workerEvent.message;
   if (FromWorker.guards.StandardErrorLineRequested(messageFromWorker)) {
-    return yield* printLoggedLine(workerEvent.workerId, messageFromWorker);
+    return yield* printLoggedLine(workerEvent.workerId, messageFromWorker, ports.workers);
   }
   if (FromWorker.guards.TraceLogRecordRequested(messageFromWorker)) {
     const traceFile = yield* TraceFile;
     traceFile.writeWorkerLogRecord(messageFromWorker.traceLogRecordJson);
     return;
   }
-  yield* onMessageAboutTask(taskRunsState, requestDependencyTaskResult, messageFromWorker);
+  yield* onMessageAboutTask(
+    taskRunsState,
+    prepareDependencyRequest,
+    workerEvent.workerId,
+    messageFromWorker,
+    ports,
+  );
   if (FromWorker.guards.TaskFiberStarted(messageFromWorker)) {
-    yield* WorkerPool.use((workerPool) => workerPool.recordBodyStartHandled(workerEvent.workerId));
+    yield* Effect.suspend(() => ports.workers.recordBodyStartHandled(workerEvent.workerId));
   }
 });
 
 const handleWorkerEvent = (
   taskRunsState: Effect.Success<typeof makeTaskRunsState>,
-  requestDependencyTaskResult: Parameters<typeof sendDependencyResultToWorker>[1],
+  prepareDependencyRequest: Parameters<typeof onMessageAboutTask>[1],
+  ports: Parameters<typeof handleMessageOrExit>[2],
   workerEvent: typeof WorkerEvent.Type,
 ) => {
   const isStandardErrorLine =
     isMessageReceived(workerEvent) && isStandardErrorLineRequested(workerEvent.message);
   return isStandardErrorLine
-    ? printLoggedLine(workerEvent.workerId, workerEvent.message)
-    : handleMessageOrExit(taskRunsState, requestDependencyTaskResult, workerEvent);
+    ? printLoggedLine(workerEvent.workerId, workerEvent.message, ports.workers)
+    : handleMessageOrExit(taskRunsState, prepareDependencyRequest, ports, workerEvent);
 };
 
 export const splitWorkerEvents = (
   taskRunsState: Effect.Success<typeof makeTaskRunsState>,
-  requestDependencyTaskResult: Parameters<typeof sendDependencyResultToWorker>[1],
+  prepareDependencyRequest: Parameters<typeof onMessageAboutTask>[1],
+  ports: Parameters<typeof handleMessageOrExit>[2],
   workerEvents: readonly (typeof WorkerEvent.Type)[],
 ) => {
-  const steps: (
-    | ReturnType<typeof handleWorkerEvent>
-    | ReturnType<typeof printLoggedRun>
-    | ReturnType<typeof printStreamWrites>
-  )[] = [];
+  const steps: (ReturnType<typeof handleWorkerEvent> | ReturnType<typeof printLoggedRun>)[] = [];
   const waiting = {
     writes: new Array<NonNullable<ReturnType<typeof streamWriteOf>>>(),
     loggedLines: new Array<NonNullable<ReturnType<typeof loggedLineOf>>>(),
@@ -713,7 +812,7 @@ export const splitWorkerEvents = (
   const printWaitingWrites = () => {
     const [firstWrite] = waiting.writes;
     if (firstWrite !== undefined) {
-      steps.push(printStreamWrites(firstWrite.workerId, waiting.writes));
+      steps.push(printStreamWrites(firstWrite.workerId, waiting.writes, ports.workers));
       waiting.writes = [];
     }
   };
@@ -735,7 +834,7 @@ export const splitWorkerEvents = (
     const write = streamWriteOf(workerEvent);
     if (write === null) {
       printWaitingWrites();
-      steps.push(handleWorkerEvent(taskRunsState, requestDependencyTaskResult, workerEvent));
+      steps.push(handleWorkerEvent(taskRunsState, prepareDependencyRequest, ports, workerEvent));
       continue;
     }
     const isFromAnotherWorker = waiting.writes[0]?.workerId !== write.workerId;

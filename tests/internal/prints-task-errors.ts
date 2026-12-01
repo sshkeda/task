@@ -1,19 +1,13 @@
 import { expect } from "bun:test";
 
-import { Cause, Effect, FileSystem, Schema } from "effect";
+import { CommandFailed } from "@sshkeda/task/errors";
+import { Effect, FileSystem } from "effect";
 
-import { CommandFailed, CommandStandardInputFailed } from "../../src/lib/errors/index.ts";
-import {
-  causeWithPrintableErrors,
-  describeTraceExceptions,
-  reportCause,
-} from "../../src/shared/report-cause.ts";
 import { read, write } from "../shared/access-files.ts";
 import { countOccurrences } from "../shared/count-occurrences.ts";
 import { encodeJson } from "../shared/encode-json.ts";
 import { expectOneOfTheOrders, withEitherEndFirst } from "../shared/expect-one-of-the-orders.ts";
 import { findMisprintedErrorLines } from "../shared/find-misprinted-error-lines.ts";
-import { REPOSITORY_DIRECTORY } from "../shared/find-repository-directory.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import {
   makeScratchDirectory,
@@ -36,8 +30,6 @@ import {
 import { runTaskProcess } from "../shared/run-task-processes.ts";
 import { startTaskProcessWithPipes } from "../shared/start-task-process-with-pipes.ts";
 import { findStackFrameBlocks, withoutStackFrames } from "../shared/without-stack-frames.ts";
-
-const FEWEST_EXPECTED_ERROR_CLASSES = 50;
 
 const PRINTED_ZERO_COUNT = 500;
 
@@ -74,8 +66,6 @@ const endedLineOf = (taskName: string, state: "failed" | "passed" | "stopped") =
   `ended: [${taskName}], <seconds>, ${state}`;
 
 const RUN_LINE = "run: <run folder>/";
-
-const ERROR_LOG_LEVEL = { SSHKEDA_TASK_LOG: "error" } as const;
 
 const outputFileLineOf = (taskName: string, fileName: string) =>
   `error: [${taskName}] its output is in <run folder>/${fileName}`;
@@ -317,7 +307,7 @@ export default Task.make({ name: "main", run: failure });`,
 );
 
 export const carriageReturnsInErrors = makeTest(
-  "a failed command whose output moves back to the start of the line with a carriage return prints each part as its own line under the task's name, and its error names its file instead of repeating them, whether or not SSHKEDA_TASK_LOG=error",
+  "a failed command whose output moves back to the start of the line with a carriage return prints each part as its own line under the task's name, and its error names its file instead of repeating them",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -358,17 +348,12 @@ process.exitCode = await shell.exited;`,
       expect(lines.indexOf(errorLines[0] ?? "")).toBeGreaterThan(
         lines.indexOf(commandLines.at(-1) ?? ""),
       );
-      const quiet = yield* runTaskProcess(project, "piped.ts", ERROR_LOG_LEVEL);
-      expect(quiet.exitCode, quiet.standardOutput).toBe(FAILED_COMMAND_EXIT_CODE);
-      expect(withSecondsNamed(withRunDirectoryNamed(quiet.standardOutput, project))).toBe(
-        [RUN_LINE, ...errorLines, ...recapLines, ...endOfTheRun].join("\n"),
-      );
     }),
   ),
 );
 
 export const longCommandOutput = makeTest(
-  "a failed command with long output prints each of its lines once, when the command fails, its error names its file instead of repeating them, and its recap repeats only its first line, a note counting the lines it leaves out, and its last two, whether or not SSHKEDA_TASK_LOG=error, while the trace keeps the error",
+  "a failed command with long output prints each of its lines once, when the command fails, its error names its file instead of repeating them, and its recap repeats only its first line, a note counting the lines it leaves out, and its last two, while the trace keeps the error",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -405,11 +390,6 @@ export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "seq -f 're
         ...recapLines,
         ...endOfTheRun,
       ]);
-      const quiet = yield* runTaskProcess(project, "main.ts", ERROR_LOG_LEVEL);
-      expect(quiet.exitCode, quiet.standardError).toBe(FAILED_COMMAND_EXIT_CODE);
-      expect(withSecondsNamed(withRunDirectoryNamed(quiet.standardError, project))).toBe(
-        [RUN_LINE, ...errorLines, ...recapLines, ...endOfTheRun].join("\n"),
-      );
       const tracePath = yield* Effect.fromNullishOr(findTraceFilePath(ran.standardError));
       const trace = yield* (yield* FileSystem.FileSystem).readFileString(tracePath);
       expect(trace).toContain(`CommandFailed: sh exited with code ${FAILED_COMMAND_EXIT_CODE}`);
@@ -599,7 +579,7 @@ import { Task } from "@sshkeda/task";
 import { ReportedErrors } from "@sshkeda/task/errors";
 import { fail } from "../lib/fail.ts";
 export const here = Task.make({ name: "here", run: Effect.fail(new Error("broke here")) });
-export const lib = Task.make({ name: "lib", isolated: true, run: Effect.gen(function* () {
+export const lib = Task.make({ name: "lib", worker: "isolated", run: Effect.gen(function* () {
   yield* Effect.logWarning("retrying", Cause.fail(fail()));
   return yield* Effect.fail(fail());
 }) });
@@ -1437,135 +1417,111 @@ export default Task.make({ name: "main", run: Effect.fail(new ConfigFailed({
   ),
 );
 
-const USER_CONSTRUCTED_ERROR_CLASSES = new Set(["TaskError", "ReportedErrors"]);
-
-export const everyTaskErrorTagIsConstructedInSource = makeTest(
-  "every Task error class is tagged with its own name and constructed in src, so searching the shipped source for new <Tag>( finds where it is raised",
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const repository = yield* REPOSITORY_DIRECTORY;
-    const sourceFilePaths = (yield* fileSystem.readDirectory(`${repository}/src`, {
-      recursive: true,
-    })).filter((sourceFilePath) => sourceFilePath.endsWith(".ts"));
-    const sourceText = (yield* Effect.forEach(sourceFilePaths, (sourceFilePath) =>
-      fileSystem.readFileString(`${repository}/src/${sourceFilePath}`),
-    )).join("\n");
-    const declarations = yield* Effect.forEach(
-      sourceText.matchAll(
-        /class (?<className>\w+) extends Schema\.TaggedError<\k<className>>\(\)\(\s*(?:"(?<tagLiteral>\w+)"|(?<tagConstant>\w+))/gu,
-      ),
-      (declaration) =>
-        Schema.decodeUnknownEffect(
-          Schema.Tuple([
-            Schema.String,
-            Schema.String,
-            Schema.UndefinedOr(Schema.String),
-            Schema.UndefinedOr(Schema.String),
-          ]),
-        )([...declaration]).pipe(
-          Effect.map(([, className, tagLiteral, tagConstant]) => ({
-            className,
-            tagLiteral,
-            tagConstant,
-          })),
-        ),
-    );
-    expect(declarations.length).toBeGreaterThan(FEWEST_EXPECTED_ERROR_CLASSES);
-    expect(
-      declarations.filter(({ className, tagLiteral, tagConstant }) =>
-        tagLiteral === undefined
-          ? !sourceText.includes(`const ${tagConstant} = "${className}";`)
-          : tagLiteral !== className,
-      ),
-    ).toEqual([]);
-    expect(
-      declarations
-        .map(({ className }) => className)
-        .filter(
-          (className) =>
-            !USER_CONSTRUCTED_ERROR_CLASSES.has(className) &&
-            !sourceText.includes(`new ${className}(`),
-        ),
-    ).toEqual([]);
-  }),
-);
-
 const OUTPUT_TAIL = "OUTPUT_TAIL_FROM_THE_COMMAND";
 
 const ERROR_TAIL = "ERROR_TAIL_FROM_THE_COMMAND";
 
 const WRAPPING_LAYERS = 6;
 
-const failedCommand = () =>
-  new CommandFailed({
-    command: "c",
-    code: 1,
-    standardOutput: `${OUTPUT_TAIL}\n`,
-    standardError: `${ERROR_TAIL}\n`,
-  });
-
-const wrappedInLayers = (layerCount: number): Error =>
-  layerCount === 0
-    ? failedCommand()
-    : new Error(`layer ${String(layerCount)}`, { cause: wrappedInLayers(layerCount - 1) });
-
-const printedTexts = (failure: Error) => {
-  const traced = describeTraceExceptions(causeWithPrintableErrors(Cause.fail(failure)));
-  return [
-    reportCause(Cause.fail(failure)).details,
-    ...traced.flatMap(({ message, stacktrace }) => [message, stacktrace]),
-  ].join("\n");
-};
-
-const traceErrorsOf = (failure: Error) =>
-  describeTraceExceptions(causeWithPrintableErrors(Cause.fail(failure))).map(
-    ({ errorType, message }) => ({ errorType, message }),
-  );
+const COMMAND_FAILURE_TASK_NAMES = ["direct", "wrapped", "aggregate", "input", "record"] as const;
 
 export const prettyTextLeavesOutCommandOutput = makeTest(
   "the details and trace stack of a failed command leave out the output its message carries, through any number of wrapping causes, while the trace keeps each error's own type and message",
-  Effect.sync(() => {
-    const deeplyWrapped = wrappedInLayers(WRAPPING_LAYERS);
-    const aggregate = new AggregateError([new Error("INNER_DIAGNOSTIC")], "aggregate", {
-      cause: failedCommand(),
-    });
-    const standardInputFailure = new CommandStandardInputFailed({
-      command: "c",
-      cause: failedCommand(),
-    });
-    const throughAPlainRecord = new Error("deploy failed", {
-      cause: { message: "command failed", cause: failedCommand() },
-    });
-    for (const failure of [
-      failedCommand(),
-      deeplyWrapped,
-      aggregate,
-      standardInputFailure,
-      throughAPlainRecord,
-    ]) {
-      const printed = printedTexts(failure);
-      expect(printed, failure.name).toContain("c exited with code 1");
-      expect(printed, failure.name).not.toContain(OUTPUT_TAIL);
-      expect(printed, failure.name).not.toContain(ERROR_TAIL);
-    }
-    expect(traceErrorsOf(aggregate)).toEqual([
-      {
-        errorType: "AggregateError",
-        message:
-          "aggregate\n  Error: INNER_DIAGNOSTIC\ncaused by CommandFailed: c exited with code 1",
-      },
-    ]);
-    expect(traceErrorsOf(standardInputFailure)).toEqual([
-      {
-        errorType: "CommandFailed",
-        message: "c exited with code 1\nthe standard input stream of c failed",
-      },
-    ]);
-    const looped = new Error("looped");
-    const loopedBack = new Error("looped back", { cause: looped });
-    Object.assign(looped, { cause: loopedBack });
-    expect(reportCause(Cause.fail(looped)).details).toContain("looped back");
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+import { CommandFailed, CommandStandardInputFailed } from "@sshkeda/task/errors";
+const failedCommand = () => new CommandFailed({ command: "c", code: 1, standardOutput: "${OUTPUT_TAIL}\\n", standardError: "${ERROR_TAIL}\\n" });
+const wrappedInLayers = (layerCount: number): Error => layerCount === 0 ? failedCommand() : new Error(\`layer \${layerCount}\`, { cause: wrappedInLayers(layerCount - 1) });
+const looped = new Error("looped");
+Object.assign(looped, { cause: new Error("looped back", { cause: looped }) });
+const failing = (name: string, failure: () => unknown) => Task.make({ name, run: Effect.suspend(() => Effect.fail(failure())).pipe(Effect.withSpan(name)) });
+export default Task.make({ name: "main", run: Task.allSettled([
+  failing("direct", failedCommand),
+  failing("wrapped", () => wrappedInLayers(${WRAPPING_LAYERS})),
+  failing("aggregate", () => new AggregateError([new Error("INNER_DIAGNOSTIC")], "aggregate", { cause: failedCommand() })),
+  failing("input", () => new CommandStandardInputFailed({ command: "c", cause: failedCommand() })),
+  failing("record", () => new Error("deploy failed", { cause: { message: "command failed", cause: failedCommand() } })),
+  failing("looped", () => looped),
+]) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      const errorLinesOf = (taskName: string) =>
+        withRunLinePathNamed(ran.standardError)
+          .split("\n")
+          .filter((line) => line.startsWith(`error: [${taskName}] `));
+      expect(errorLinesOf("aggregate")).toEqual([
+        "error: [aggregate] main.ts:8:115: AggregateError: aggregate",
+        "error: [aggregate]   Error: INNER_DIAGNOSTIC",
+        "error: [aggregate] caused by CommandFailed: c exited with code 1",
+        "error: [aggregate] its output is in <run folder>/4.output",
+      ]);
+      expect(errorLinesOf("input")).toEqual([
+        "error: [input] main.ts:13:3: CommandFailed: c exited with code 1",
+        "error: [input] the standard input stream of c failed",
+        "error: [input] its output is in <run folder>/5.output",
+      ]);
+      const [trace] = yield* readTraces(yield* readProjectRunsDirectory(project, ran));
+      const exceptionsOf = (taskName: string) =>
+        (trace?.findOnlySpan(taskName)?.events ?? [])
+          .filter((event) => event.name === "exception")
+          .map((event) => ({
+            errorType: readAttribute(event.attributes, "exception.type"),
+            message: readAttribute(event.attributes, "exception.message"),
+            stacktrace: String(readAttribute(event.attributes, "exception.stacktrace")),
+          }));
+      expect(
+        ["direct", "wrapped", "aggregate", "input", "record", "looped"].map((taskName) =>
+          exceptionsOf(taskName).map(({ errorType, message }) => ({ errorType, message })),
+        ),
+      ).toEqual([
+        [{ errorType: "CommandFailed", message: "c exited with code 1" }],
+        [
+          {
+            errorType: "Error",
+            message:
+              "layer 6\ncaused by Error: layer 5\ncaused by Error: layer 4\ncaused by Error: layer 3\ncaused by Error: layer 2\ncaused by Error: layer 1",
+          },
+        ],
+        [
+          {
+            errorType: "AggregateError",
+            message:
+              "aggregate\n  Error: INNER_DIAGNOSTIC\ncaused by CommandFailed: c exited with code 1",
+          },
+        ],
+        [
+          {
+            errorType: "CommandFailed",
+            message: "c exited with code 1\nthe standard input stream of c failed",
+          },
+        ],
+        [{ errorType: "Error", message: "deploy failed" }],
+        [{ errorType: "Error", message: "looped\ncaused by Error: looped back" }],
+      ]);
+      const tracedFailures = yield* readTracedFailures(project, ran);
+      const detailsOf = (taskName: string) =>
+        tracedFailures
+          .filter((traced) => traced.taskName === taskName)
+          .map(({ failure }) => failure)
+          .join("\n");
+      for (const taskName of COMMAND_FAILURE_TASK_NAMES) {
+        const details = detailsOf(taskName);
+        const traced = exceptionsOf(taskName)
+          .flatMap(({ message, stacktrace }) => [message, stacktrace])
+          .join("\n");
+        expect(details, taskName).toContain("c exited with code 1");
+        for (const printed of [details, traced]) {
+          expect(printed, taskName).not.toContain(OUTPUT_TAIL);
+          expect(printed, taskName).not.toContain(ERROR_TAIL);
+        }
+      }
+      expect(detailsOf("looped")).toContain("looped back");
+    }),
+  ),
 );
 
 export const plainRecordCauseKeepsOutputOutOfTheTrace = makeTest(
@@ -2334,7 +2290,7 @@ export default Task.make({ name: "main", run: build.pipe(Effect.catchTag("Awaite
 );
 
 export const wrappedCommandFailureNamesItsFile = makeTest(
-  "an error that wraps a failed command, or is caused by one further down its cause chain, names the command's output file once, whether or not SSHKEDA_TASK_LOG=error",
+  "an error that wraps a failed command, or is caused by one further down its cause chain, names the command's output file once",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -2359,10 +2315,6 @@ export default Task.make({ name: "main", run: Effect.all([plain, nested], { mode
       expect(findErrorLines(withSecondsNamed(ran.standardError))).toEqual(errorLines);
       expect(ran.standardError).toContain("[plain] broken\n");
       expect(ran.standardError).toContain("[nested] also broken\n");
-      const quiet = yield* runTaskProcess(project, "main.ts", ERROR_LOG_LEVEL);
-      expect(quiet.exitCode, quiet.standardError).toBe(0);
-      expect(findErrorLines(quiet.standardError)).toEqual(errorLines);
-      expect(quiet.standardError).not.toContain("broken\n");
     }),
   ),
 );

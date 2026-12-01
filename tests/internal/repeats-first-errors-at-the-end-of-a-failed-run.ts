@@ -1,11 +1,14 @@
 import { expect } from "bun:test";
 
+import { CommandFailed } from "@sshkeda/task/errors";
 import { Effect, FileSystem } from "effect";
 
-import { formatRecapLines } from "../../src/lib/main-thread/shared/format-recap-lines.ts";
-import { countLineBreaks, countLineFeeds } from "../../src/shared/count-line-breaks.ts";
-import { nameTask } from "../../src/shared/label-lines.ts";
+import {
+  AWAIT_SIGNALS_SOURCE,
+  AWAIT_TASK_FILE_LINE_STARTING_SOURCE,
+} from "../shared/await-signals-in-fixtures.ts";
 import { countOccurrences } from "../shared/count-occurrences.ts";
+import { encodeJson } from "../shared/encode-json.ts";
 import { EXIT_CODE_AFTER_SIGINT } from "../shared/exit-codes-after-stop-signals.ts";
 import { expectOneOfTheOrders, withEitherEndFirst } from "../shared/expect-one-of-the-orders.ts";
 import { findMisprintedErrorLines } from "../shared/find-misprinted-error-lines.ts";
@@ -217,35 +220,6 @@ export default Task.make({ name: "main", run: Task.allSettled([broke, hang]) });
   ),
 );
 
-export const repeatAtTheErrorLogLevel = makeTest(
-  "a failed run with SSHKEDA_TASK_LOG=error still prints the recap line of each failed task before the summary",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "main.ts": `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-import { TaskError } from "@sshkeda/task/errors";
-export default Task.make({ name: "main", run: Effect.log("hidden").pipe(Effect.andThen(Effect.fail(new TaskError({ message: "broke" })))) });`,
-      });
-      const ran = yield* runTaskProcess(project, "main.ts", { SSHKEDA_TASK_LOG: "error" });
-      expect(ran.exitCode, ran.standardError).toBe(1);
-      const runDirectoryPath = findRunDirectoryPath(ran.standardError);
-      const errorLine = "error: [main] main.ts:4:100: TaskError: broke";
-      const pointerLine = `error: [main] its output is in ${runDirectoryPath}/1.output`;
-      expect(withSecondsNamed(ran.standardError)).toBe(
-        [
-          `run: ${runDirectoryPath}/`,
-          errorLine,
-          pointerLine,
-          "recap: [main] 1.output | main.ts:4:100: TaskError: broke",
-          "failed: [main] (1 of 1 task), <seconds>",
-          `run: ${runDirectoryPath}/`,
-        ].join("\n"),
-      );
-    }),
-  ),
-);
-
 export const nothingRepeatedWhenTheRunPasses = makeTest(
   "a run that passes prints no recap line, even when it caught a task's failure",
   Effect.scoped(
@@ -428,7 +402,7 @@ export default Task.make({ name: "main", run: Effect.scoped(Effect.gen(function*
 );
 
 export const sharedFailureIsRepeatedOnce = makeTest(
-  "with SSHKEDA_TASK_LOG=debug, a failure that one awaiting task caught and another did not is recapped once, under the task that failed",
+  "a failure that one awaiting task caught and another did not is recapped once, under the task that failed",
   Effect.scoped(
     Effect.gen(function* () {
       const project = yield* makeProject({
@@ -438,29 +412,24 @@ import { TaskError } from "@sshkeda/task/errors";
 const dependency = Task.make({ name: "dependency", run: Effect.fail(new TaskError({ message: "dependency broke" })) });
 const waitFor = (pipeName: string) => Effect.ignore(Task.exec("cat", [pipeName]));
 const catcher = Task.make({ name: "catcher", run: dependency.pipe(Effect.ignore, Effect.andThen(waitFor("release-catcher"))) });
-const uncaught = Task.make({ name: "uncaught", run: Effect.asVoid(dependency).pipe(Effect.ensuring(waitFor("release-uncaught"))) });
-export default Task.make({ name: "main", run: Task.allSettled([catcher, uncaught]).pipe(Effect.ensuring(waitFor("release-main"))) });`,
+const uncaught = Task.make({ name: "uncaught", run: Effect.asVoid(dependency).pipe(Effect.ensuring(Effect.suspend(() => awaitTaskFileLineStarting("ended: [catcher], ")))) });
+export default Task.make({ name: "main", run: Task.allSettled([catcher, uncaught]).pipe(Effect.ensuring(waitFor("release-main"))) });
+${AWAIT_SIGNALS_SOURCE}
+${AWAIT_TASK_FILE_LINE_STARTING_SOURCE}`,
       });
-      const started = yield* startTaskProcessWithPipes(
-        project,
-        ["release-catcher", "release-uncaught", "release-main"],
-        { SSHKEDA_TASK_LOG: "debug" },
-      );
+      const started = yield* startTaskProcessWithPipes(project, [
+        "release-catcher",
+        "release-main",
+      ]);
       yield* started.releaseAfter(["ended: [dependency]"], "release-catcher");
-      yield* started.releaseAfter(["ended: [catcher]"], "release-uncaught");
       yield* started.releaseAfter(["ended: [uncaught]"], "release-main");
       const ran = yield* started.waitForExit;
       expect(ran.exitCode, ran.standardError).toBe(1);
       expect(printedLinesOf(ran.standardError), ran.standardError).toEqual([
         "run: <run folder>/",
-        "started: [main], <seconds>, 1.output",
-        "started: [catcher], <seconds>, 2.output",
-        "started: [uncaught], <seconds>, 3.output",
-        "started: [dependency], <seconds>, 4.output",
         "error: [dependency] main.ts:4:69: TaskError: dependency broke",
         "error: [dependency] its output is in <run folder>/4.output",
         "ended: [dependency], <seconds>, failed",
-        "ended: [catcher], <seconds>, passed",
         "ended: [uncaught], <seconds>, failed",
         "ended: [main], <seconds>, failed",
         "recap: [dependency] 4.output | main.ts:4:69: TaskError: dependency broke",
@@ -881,11 +850,32 @@ export const failedCommandRecapEscapesAndCuts = makeTest(
   ),
 );
 
+const ODD_TASK_NAME_SOURCE = String.raw`"a\u2028b\u2029c\u0085d\ve\ff"`;
+
+const ODD_TASK_NAME_PRINTED = String.raw`[a\u2028b\u2029c\u0085d\u000Be\u000Cf]`;
+
 export const taskNamesEscapeLineBreaks = makeTest(
   "a task name escapes every character a reader may take as a line break",
-  Effect.sync(() => {
-    expect(nameTask("a b c\u0085d\ve\ff")).toBe(String.raw`[a b c\u0085d\u000Be\u000Cf]`);
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: ${ODD_TASK_NAME_SOURCE}, run: Effect.fail(new Error("bad")) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(printedLinesOf(ran.standardError)).toEqual([
+        "run: <run folder>/",
+        `error: ${ODD_TASK_NAME_PRINTED} main.ts:3:87: Error: bad`,
+        `error: ${ODD_TASK_NAME_PRINTED} its output is in <run folder>/1.output`,
+        `ended: ${ODD_TASK_NAME_PRINTED}, <seconds>, failed`,
+        `recap: ${ODD_TASK_NAME_PRINTED} 1.output | main.ts:3:87: Error: bad`,
+        `failed: ${ODD_TASK_NAME_PRINTED} (1 of 1 task), <seconds>`,
+        "run: <run folder>/",
+      ]);
+    }),
+  ),
 );
 
 export const secretCommandRecapsNoOutput = makeTest(
@@ -951,27 +941,6 @@ export const twoErrorsAtOnceRecapTheLast = makeTest(
       );
       expect(recapLinesOf(ranTaskErrorLast.standardError)).toEqual([
         "recap: [main] 1.output | main.ts:6:21: TaskError: the check failed",
-      ]);
-    }),
-  ),
-);
-
-export const recapLinesAtTheErrorLevel = makeTest(
-  "at SSHKEDA_TASK_LOG=error a failed command's recap still prints its output lines with the other recap lines",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "main.ts": `import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "seq 1 5; exit ${FAILED_COMMAND_EXIT_CODE}"]) });`,
-      });
-      const ran = yield* runTaskProcess(project, "main.ts", { SSHKEDA_TASK_LOG: "error" });
-      expect(ran.exitCode, ran.standardError).toBe(FAILED_COMMAND_EXIT_CODE);
-      expect(recapLinesOf(ran.standardError)).toEqual([
-        `recap: [main] 1.output | main.ts:2:52: CommandFailed: sh exited with code ${FAILED_COMMAND_EXIT_CODE}`,
-        "recap: [main] 1",
-        "recap: [main] (2 lines are not shown)",
-        "recap: [main] 4",
-        "recap: [main] 5",
       ]);
     }),
   ),
@@ -1113,24 +1082,83 @@ export default Task.make({ name: "main", run: Effect.die(new Error("x".repeat(${
   ),
 );
 
+const recapOfGivenOutputLines = (outputLines: readonly string[]) =>
+  Effect.gen(function* () {
+    const project = yield* makeProject({
+      "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+import { ReportedErrors } from "@sshkeda/task/errors";
+export default Task.make({ name: "t", run: Effect.fail(new ReportedErrors({ reportedErrors: [{ tag: "Step", location: "step.ts:1:1", message: "bad", outputLines: ${yield* encodeJson(outputLines)} }] })) });`,
+    });
+    const ran = yield* runTaskProcess(project, "main.ts");
+    expect(ran.exitCode, ran.standardError).toBe(1);
+    return recapLinesOf(ran.standardError);
+  });
+
 export const recapEscapesGivenOutputLines = makeTest(
   "recap output lines given in a reported error print escaped, so they can't start a line of their own or carry terminal codes",
-  Effect.sync(() => {
-    expect(
-      formatRecapLines("t", { text: "Step: bad", outputLines: ["a\nb\u001B[31m"] }, "1.output"),
-    ).toEqual(["recap: [t] 1.output | Step: bad", String.raw`recap: [t] a\nb\u001B[31m`]);
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      expect(yield* recapOfGivenOutputLines(["a\nb\u001B[31m"])).toEqual([
+        "recap: [t] 1.output | step.ts:1:1: Step: bad",
+        String.raw`recap: [t] a\nb\u001B[31m`,
+      ]);
+    }),
+  ),
 );
+
+const BETWEEN_THE_SHOWN_LINES = [
+  "",
+  "a",
+  "a\n",
+  "a\r\nb\r\n",
+  "\r\r\n\n",
+  "a\rb\nc",
+  "\n\r",
+] as const;
+
+const LINE_BREAKS_BETWEEN_THE_SHOWN_LINES = ["0", "0", "1", "2", "3", "2", "2"] as const;
+
+const describeLinesNotShown = (lineCount: number) =>
+  lineCount === 1 ? "(1 line is not shown)" : `(${String(lineCount)} lines are not shown)`;
+
+const failedCommandWithOutput = (name: string, standardOutput: string) =>
+  `Task.make({ name: "${name}", run: Effect.fail(new CommandFailed({ command: "c", code: 1, standardOutput: ${standardOutput}, standardError: "" })) })`;
+
+const FAILED_COMMAND_WITH_OUTPUT_IMPORTS = `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+import { CommandFailed } from "@sshkeda/task/errors";`;
 
 export const lineBreaksAreCountedOnceEach = makeTest(
   "a line break is a line feed, a carriage return or the two together, counted once",
-  Effect.sync(() => {
-    expect(
-      ["", "a", "a\n", "a\r\nb\r\n", "\r\r\n\n", "a\rb\nc", "\n\r"].map((text) =>
-        String(countLineBreaks(text)),
-      ),
-    ).toEqual(["0", "0", "1", "2", "3", "2", "2"]);
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      const tasks = yield* Effect.forEach(BETWEEN_THE_SHOWN_LINES, (between, index) =>
+        Effect.map(encodeJson(`first\nm${between}m\nsecond\nthird\n`), (standardOutput) =>
+          failedCommandWithOutput(`count${String(index)}`, standardOutput),
+        ),
+      );
+      const project = yield* makeProject({
+        "main.ts": `${FAILED_COMMAND_WITH_OUTPUT_IMPORTS}
+export default Task.make({ name: "main", run: Task.allSettled([${tasks.join(", ")}]) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      const recapLines = recapLinesOf(ran.standardError);
+      expect(
+        BETWEEN_THE_SHOWN_LINES.map((_between, index) =>
+          recapLines.filter((line) => line.startsWith(`recap: [count${String(index)}] `)).slice(1),
+        ),
+        ran.standardError,
+      ).toEqual(
+        LINE_BREAKS_BETWEEN_THE_SHOWN_LINES.map((lineBreaks, index) =>
+          ["first", describeLinesNotShown(Number(lineBreaks) + 1), "second", "third"].map(
+            (line) => `recap: [count${String(index)}] ${line}`,
+          ),
+        ),
+      );
+    }),
+  ),
 );
 
 const GIVEN_LINE_CHARACTERS = 198;
@@ -1141,38 +1169,60 @@ const LONG_GIVEN_LINE = `${"x".repeat(GIVEN_LINE_CHARACTERS)}\u001B`;
 
 export const recapCutsGivenOutputLines = makeTest(
   "a recap output line given in a reported error that is longer than 200 code units once escaped is cut to 200 with a note",
-  Effect.sync(() => {
-    expect(
-      formatRecapLines("t", { text: "Step: bad", outputLines: [LONG_GIVEN_LINE] }, "1.output"),
-    ).toEqual([
-      "recap: [t] 1.output | Step: bad",
-      `recap: [t] ${"x".repeat(GIVEN_LINE_CHARACTERS_SHOWN)} (35 more characters are not shown)`,
-    ]);
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      expect(yield* recapOfGivenOutputLines([LONG_GIVEN_LINE])).toEqual([
+        "recap: [t] 1.output | step.ts:1:1: Step: bad",
+        `recap: [t] ${"x".repeat(GIVEN_LINE_CHARACTERS_SHOWN)} (35 more characters are not shown)`,
+      ]);
+    }),
+  ),
 );
-
-const recapOfOneOutputLine = (outputLine: string) =>
-  formatRecapLines("t", { text: "Step: bad", outputLines: [outputLine] }, "1.output");
 
 export const cutRecapLineIsNotCutAgain = makeTest(
   "a recap line that was already cut prints unchanged when it is recapped again",
-  Effect.sync(() => {
-    const [, cutOnce = ""] = recapOfOneOutputLine(LONG_GIVEN_LINE);
-    expect(recapOfOneOutputLine(cutOnce.slice("recap: [t] ".length))).toEqual([
-      "recap: [t] 1.output | Step: bad",
-      cutOnce,
-    ]);
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      const [, cutOnce = ""] = yield* recapOfGivenOutputLines([LONG_GIVEN_LINE]);
+      expect(yield* recapOfGivenOutputLines([cutOnce.slice("recap: [t] ".length)])).toEqual([
+        "recap: [t] 1.output | step.ts:1:1: Step: bad",
+        cutOnce,
+      ]);
+    }),
+  ),
 );
 
 const MANY_LINES = 1_000_000;
 
+const OUTPUT_LINES_IN_A_COMMAND_MESSAGE = 20;
+
 export const manyLineBreaksAreCounted = makeTest(
   "a million line breaks are counted",
-  Effect.sync(() => {
-    expect(countLineBreaks("\r\nx".repeat(MANY_LINES))).toBe(MANY_LINES);
-    expect(countLineFeeds("\n".repeat(MANY_LINES))).toBe(MANY_LINES);
-  }),
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `${FAILED_COMMAND_WITH_OUTPUT_IMPORTS}
+export default ${failedCommandWithOutput("main", `\`first\${"\\r\\nx".repeat(${String(MANY_LINES)})}\\r\\nsecond\\r\\nthird\\r\\n\``)};`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expect(recapLinesOf(ran.standardError).slice(1), ran.standardError).toEqual([
+        "recap: [main] first",
+        `recap: [main] (${String(MANY_LINES)} lines are not shown)`,
+        "recap: [main] second",
+        "recap: [main] third",
+      ]);
+      const [, , leftOut] = new CommandFailed({
+        command: "c",
+        code: 1,
+        standardOutput: "x\n".repeat(MANY_LINES),
+        standardError: "",
+      }).message.split("\n");
+      expect(leftOut).toBe(
+        `(${String(MANY_LINES - OUTPUT_LINES_IN_A_COMMAND_MESSAGE)} earlier lines are not shown; see standardOutput)`,
+      );
+    }),
+  ),
 );
 
 const WIDE_TASK_NAME_CHARACTERS = 2000;
@@ -1198,6 +1248,68 @@ export default Task.make({ name: "界".repeat(${String(WIDE_TASK_NAME_CHARACTERS
         ran.standardError,
       ).toHaveLength(1 + WIDE_INNER_DETAIL_LINES);
       expect(recapLines.join("\n"), ran.standardError).not.toContain("nested recap line");
+    }),
+  ),
+);
+
+const LATE_LOAD_SETUP_LIMIT = "2 seconds";
+
+const LATE_FILE_THAT_HANGS_ON_THE_MAIN_THREAD = `import { isMainThread } from "node:worker_threads";
+import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+if (isMainThread) {
+  process.stderr.write("late.ts is loading on the main thread\\n");
+  await new Promise(() => {});
+}
+export const late = Task.make({ name: "late", run: Effect.log("late ran") });`;
+
+const MAIN_LOADING_THE_LATE_FILE = `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+export default Task.make({ name: "main", run: Effect.gen(function* () {
+  const { late } = yield* Effect.promise(() => import("./late.ts"));
+  yield* late;
+}) });`;
+
+export const lateLoadTimeoutIsRecapped = makeTest(
+  "a task whose file a body loads with import() and that fails at the setup limit while that file loads is named on the failed: line and gets a recap line",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "late.ts": LATE_FILE_THAT_HANGS_ON_THE_MAIN_THREAD,
+        "main.ts": MAIN_LOADING_THE_LATE_FILE,
+      });
+      const started = yield* startTaskProcess(project, "main.ts", {
+        SSHKEDA_TASK_SETUP_LIMIT: LATE_LOAD_SETUP_LIMIT,
+      });
+      yield* started.waitForLine("late.ts is loading on the main thread");
+      const ran = yield* started.waitForExit;
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      expectTheRunToEndWith(ran.standardError, [
+        `recap: [late] 2.output | TaskSetupTimedOut: setup timed out after 2s while loading ${project.directory}/late.ts`,
+        "failed: [late] (1 of 2 tasks), 1 stopped, <seconds>",
+        `run: ${findRunDirectoryPath(ran.standardError)}/`,
+      ]);
+    }),
+  ),
+);
+
+export const lateLoadStoppedIsCounted = makeTest(
+  "Ctrl-C while the run process imports the file of a task that a body loaded with import() and then awaited names that task on the stopped: line",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "late.ts": LATE_FILE_THAT_HANGS_ON_THE_MAIN_THREAD,
+        "main.ts": MAIN_LOADING_THE_LATE_FILE,
+      });
+      const started = yield* startTaskProcess(project, "main.ts");
+      yield* started.waitForLine("late.ts is loading on the main thread");
+      yield* started.sendSignal("INT");
+      const ran = yield* started.waitForExit;
+      expect(ran.exitCode, ran.standardError).toBe(EXIT_CODE_AFTER_SIGINT);
+      expectTheRunToEndWith(ran.standardError, [
+        "stopped: [main] [late] (2 of 2 tasks), <seconds>",
+        `run: ${findRunDirectoryPath(ran.standardError)}/`,
+      ]);
     }),
   ),
 );

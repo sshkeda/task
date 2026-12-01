@@ -24,7 +24,7 @@ export const WorkerStageEvent = Schema.TaggedUnion({
   DrainOutput: {},
   EndTask: {},
   Exit: { exitCode: Schema.Int, uncaughtError: Schema.NullOr(PrintableError) },
-  RequestExit: {},
+  RequestExit: { onlyWhenIdle: Schema.optionalKey(Schema.Boolean) },
   Terminate: TerminatingTask,
 });
 
@@ -90,8 +90,8 @@ export const moveWorkerStage = (
         : stay(stage),
     EndTask: () => moveOnEndTask(stage),
     Exit: (exit) => moveOnExit(stage, exit),
-    RequestExit: () =>
-      isUsable(stage)
+    RequestExit: ({ onlyWhenIdle }) =>
+      (onlyWhenIdle === true ? WorkerStage.guards.Idle(stage) : isUsable(stage))
         ? ([WorkerStage.cases.ExitRequested.make({}), "sendExit"] as const)
         : stay(stage),
     Terminate: ({ terminatingTaskName }) =>

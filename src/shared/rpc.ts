@@ -9,7 +9,7 @@ import { TaskOptionsRead } from "./resolve-task-options.ts";
 import { RootTaskGroup } from "./root-task-group.ts";
 import { TerminalCommand, TerminalCommandEnded, TerminalCommandId } from "./run-in-terminal.ts";
 import { RunMarker } from "./run-marker.ts";
-import { AwaitedTasksFailure, TaskRequestFailure } from "./task-errors.ts";
+import { AnsweredTaskRequestFailure, AwaitedTasksFailure } from "./task-errors.ts";
 
 export const StandardInputRead = Schema.TaggedUnion({
   Chunks: { chunks: Schema.NonEmptyArray(Schema.Uint8Array) },
@@ -44,12 +44,18 @@ export const StartTaskFiber = Schema.Struct({
   taskName: Schema.String,
   rootTaskFilePath: Schema.String,
   taskFilePath: Schema.String,
+  taskDefinitionFile: Schema.NullOr(Schema.String),
   runDirectoryPath: Schema.String,
   commandRecapDirectoryPath: Schema.NullOr(Schema.String),
   cleanup: Schema.DurationFromMillis,
   traceId: Schema.String,
   spanId: Schema.String,
   standardInput: Schema.Struct({ isTerminal: Schema.Boolean, rootTaskName: Schema.String }),
+});
+
+export const TaskDefinition = Schema.Struct({
+  file: Schema.String,
+  location: Schema.NullOr(Schema.String),
 });
 
 export const TaskMadeInBody = Schema.Struct({
@@ -68,6 +74,12 @@ export const TaskFiberResult = Schema.TaggedUnion({
     failedCommandExitCode: Schema.optional(Schema.Int),
     awaitedTaskNames: Schema.optional(Schema.Array(Schema.String)),
     stackFrames: Schema.optional(StackFrameBlocks),
+    refusedAsMadeIn: Schema.optional(
+      Schema.Struct({
+        location: Schema.UndefinedOr(Schema.String),
+        definitionFiles: Schema.Tuple([Schema.String, Schema.String]),
+      }),
+    ),
   },
   AwaitedTasksFailed: { failure: AwaitedTasksFailure },
   CleanupFailed: {
@@ -126,6 +138,7 @@ export const TASK_EVENT_FIELDS = {
   TaskFiberStarted: { taskName: Schema.String },
   TaskFiberReceivedAwaitedFailure: { taskName: Schema.String, awaitedTaskName: Schema.String },
   TaskFiberFailedBeforeCleanup: { taskName: Schema.String, failure: TaskFiberFailure },
+  TaskFiberProcessExited: { taskName: Schema.String, processId: Schema.Int },
   TaskFiberProcessLeaderExited: {
     taskName: Schema.String,
     processId: Schema.Int,
@@ -178,9 +191,11 @@ export const MainThreadRpcs = RpcGroup.make(
       dependencyTaskName: Schema.String,
       dependencyTaskFilePath: Schema.NullOr(Schema.String),
       dependencyTaskMadeInBody: Schema.NullOr(TaskMadeInBody),
+      dependencyTaskDefinition: Schema.NullOr(TaskDefinition),
+      dependencyUsesParentWorker: Schema.Boolean,
     },
     success: Schema.Struct({ value: Schema.optionalKey(Schema.Json) }),
-    error: TaskRequestFailure,
+    error: AnsweredTaskRequestFailure,
   }),
   Rpc.make("ReadStandardInput", {
     payload: { taskName: Schema.String },

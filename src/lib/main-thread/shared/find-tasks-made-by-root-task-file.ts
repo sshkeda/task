@@ -26,13 +26,13 @@ import {
   BrokenTasksFound,
   RootTaskNotMadeWhileLoading,
   TaskCleanupInvalid,
-  TaskIsolatedInvalid,
   TaskMadeAtUnknownLocation,
   TaskMadeMoreThanOnce,
   TaskNameBlank,
   TaskNameEmpty,
   TaskOptionsUnknown,
   TaskTimeoutInvalid,
+  TaskWorkerInvalid,
 } from "./main-thread-errors.ts";
 import type { TaskDefinitionViolation } from "./main-thread-errors.ts";
 import { RunRootTaskConfig } from "./provide-run-root-task-config.ts";
@@ -43,6 +43,7 @@ export const checkTasksMadeWithName = (
     readonly location: string | undefined;
     readonly options: typeof TaskOptionsRead.Type;
     readonly definitionNotGiven?: ReturnType<typeof findDefinitionNotGiven>;
+    readonly definitionFile?: string | null;
   }[],
   madeOnWorkerId: number | null,
 ) => {
@@ -102,15 +103,16 @@ export const checkTasksMadeWithName = (
     );
     return { violations, discovered: null };
   }
-  const { timeout, cleanup, isolated, unknownOptionNames } = madeTask.options;
+  const { timeout, cleanup, worker, unknownOptionNames } = madeTask.options;
   if (TaskDurationOption.guards.Invalid(timeout)) {
     violations.push(new TaskTimeoutInvalid({ taskName, timeout: timeout.text }));
   }
   if (TaskDurationOption.guards.Invalid(cleanup)) {
     violations.push(new TaskCleanupInvalid({ taskName, cleanup: cleanup.text }));
   }
-  if (Predicate.isObject(isolated)) {
-    violations.push(new TaskIsolatedInvalid({ taskName, isolated: isolated.invalidText }));
+  const isWorkerInvalid = Predicate.isObject(worker);
+  if (isWorkerInvalid) {
+    violations.push(new TaskWorkerInvalid({ taskName, worker: worker.invalidText }));
   }
   if (Arrays.isReadonlyArrayNonEmpty(unknownOptionNames)) {
     violations.push(
@@ -121,9 +123,11 @@ export const checkTasksMadeWithName = (
       }),
     );
   }
-  const isMissingDuration =
-    TaskDurationOption.guards.Invalid(timeout) || TaskDurationOption.guards.Invalid(cleanup);
-  if (isMissingDuration) {
+  const hasInvalidOptions =
+    TaskDurationOption.guards.Invalid(timeout) ||
+    TaskDurationOption.guards.Invalid(cleanup) ||
+    isWorkerInvalid;
+  if (hasInvalidOptions) {
     return { violations, discovered: null };
   }
   return {
@@ -131,9 +135,10 @@ export const checkTasksMadeWithName = (
     discovered: {
       location,
       filePath: taskFilePath,
+      definitionFile: madeTask.definitionFile ?? null,
       timeoutDuration: timeout.duration,
       cleanupDuration: cleanup.duration ?? STOP_GRACE_PERIOD,
-      isolated: isolated === true,
+      worker,
       madeOnWorkerId,
     },
   };
@@ -142,14 +147,16 @@ export const checkTasksMadeWithName = (
 const readTasksMade = (madeTasks: ReturnType<typeof listTasksMadeWithName>) =>
   madeTasks.map((made) => ({
     location: made.location,
+    definitionFile: made.definitionFile,
     options: readTaskOptions(made.task.options),
     definitionNotGiven: findDefinitionNotGiven(made.task),
   }));
 
-export const findTaskMadeLate = Effect.fn(function* (taskName: string, taskFilePath: string) {
-  yield* Effect.promise(() => import(taskFilePath));
-  return checkTasksMadeWithName(taskName, readTasksMade(listTasksMadeWithName(taskName)), null);
-});
+export const importTaskFileLate = (taskFilePath: string) =>
+  Effect.promise(() => import(taskFilePath));
+
+export const checkTaskMadeLate = (taskName: string) =>
+  checkTasksMadeWithName(taskName, readTasksMade(listTasksMadeWithName(taskName)), null);
 
 export const findTasksMadeByRootTaskFile = Effect.fn(function* () {
   const path = yield* Path.Path;

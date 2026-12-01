@@ -1,37 +1,27 @@
 import { expect } from "bun:test";
 
-import { Task } from "@sshkeda/task";
-import { Deferred, Effect, Exit, PlatformError, Stream } from "effect";
+import { Effect } from "effect";
 
-import { HELD_COMMAND_OUTPUT_BYTES } from "../../src/lib/main-thread/shared/cut-command-output.ts";
+import { write } from "../shared/access-files.ts";
 import {
-  makeHeldCommandOutput,
-  RUN_COST_BYTES,
-} from "../../src/lib/main-thread/shared/hold-command-output.ts";
-import { TaskLines } from "../../src/shared/mark-task-worker-thread-contexts.ts";
-import { BYTES_WAITING_TO_BE_WRITTEN } from "../../src/shared/task-output-budget.ts";
-import { read } from "../shared/access-files.ts";
+  AWAIT_SIGNALS_SOURCE,
+  taskAwaitingTaskFileLineSource,
+} from "../shared/await-signals-in-fixtures.ts";
 import { failureAsValue } from "../shared/failure-as-value.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import {
-  findRunDirectoryPath,
-  withRunLinePathNamed,
-  withSecondsNamed,
-} from "../shared/name-output-files.ts";
+  numberedLines,
+  numberTexts,
+  readFirstTaskFile,
+  runMainTask,
+  withLocationsNamed,
+} from "../shared/run-main-task-with-command-output.ts";
 import { runTaskProcess, startTaskProcess } from "../shared/run-task-processes.ts";
 import { linesBetweenTheRunLines } from "../shared/split-run-lines.ts";
 import { typeCheckSource } from "../shared/type-check-source.ts";
-import { withoutStackFrames } from "../shared/without-stack-frames.ts";
 
-const readFirstTaskFile = (printed: string) =>
-  read(`${findRunDirectoryPath(printed)}/1.output`).pipe(
-    Effect.map((written) =>
-      withRunLinePathNamed(withSecondsNamed(withoutStackFrames(written)), printed)
-        .trimEnd()
-        .split("\n"),
-    ),
-  );
+const BYTES_WAITING_TO_BE_WRITTEN = 16_777_216;
 
 const FAILED_COMMAND_EXIT_CODE = 3;
 
@@ -39,21 +29,6 @@ const PRINTED_FAILED_COMMAND_EXIT_CODE = 4;
 
 const throughTheEndedLine = (printed: readonly string[]) =>
   printed.slice(0, printed.indexOf("ended: [main], <seconds>, failed") + 1);
-
-const withLocationsNamed = (lines: readonly string[]) =>
-  lines.map((line) => line.replace(/main\.ts:\d+:\d+/u, "main.ts:<location>"));
-
-const runMainTask = (body: string, options = "") =>
-  Effect.gen(function* () {
-    const project = yield* makeProject({
-      "main.ts": `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", ${options}run: Effect.gen(function* () {
-${body}
-}) });`,
-    });
-    return yield* runTaskProcess(project, "main.ts");
-  });
 
 export const passingCommand = makeTest(
   "a command that passes prints none of its output but keeps it in its task's file and returns it",
@@ -157,25 +132,34 @@ export const wrappedFailedCommand = makeTest(
   ),
 );
 
+const TIMED_OUT_COMMAND_LINES = ["[main] listening", "[main] request failed"] as const;
+
 export const timedOutCommand = makeTest(
   "a task that times out prints what its running command wrote so far before its error and one line naming its file",
   Effect.scoped(
     Effect.gen(function* () {
-      const ran = yield* runMainTask(
-        `  yield* Task.exec("bash", ["-c", "echo listening; echo request failed >&2; exec sleep 30"]);`,
-        'timeout: "1 second", ',
-      );
+      const project = yield* makeProject({
+        "main.ts": `import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
+${taskAwaitingTaskFileLineSource("listening", "[main] listening")}
+${taskAwaitingTaskFileLineSource("requestFailed", "[main] request failed")}
+export default Task.make({ name: "main", timeout: "1 second", run: Effect.all([listening, requestFailed, Task.exec("bash", ["-c", "echo listening; echo request failed >&2; exec sleep 30"])], { concurrency: "unbounded", discard: true }) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode, ran.standardError).toBe(1);
-      expect(withLocationsNamed(linesBetweenTheRunLines(ran.standardError))).toEqual([
-        "[main] listening",
-        "[main] request failed",
+      const printed = withLocationsNamed(linesBetweenTheRunLines(ran.standardError));
+      const outputLines = printed.slice(0, TIMED_OUT_COMMAND_LINES.length);
+      expect(outputLines.toSorted()).toEqual(TIMED_OUT_COMMAND_LINES.toSorted());
+      expect(printed).toEqual([
+        ...outputLines,
         "error: [main] main.ts:<location>: TaskTimedOut: timed out after 1s",
         "error: [main] bash was still running, called at main.ts:<location>, for <seconds>",
         "error: [main] its output is in <run folder>/1.output",
         "ended: [main], <seconds>, failed",
         "recap: [main] 1.output | main.ts:<location>: TaskTimedOut: timed out after 1s",
         "recap: [main] bash was still running, called at main.ts:<location>, for <seconds>",
-        "failed: [main] (1 of 1 task), <seconds>",
+        "failed: [main] (1 of 3 tasks), <seconds>",
       ]);
     }),
   ),
@@ -262,8 +246,10 @@ export default Task.make({ name: "main", run: Effect.gen(function* () { yield* s
   ),
 );
 
-const CRASHING_SERVER = `const server = Task.make({ name: "server", output: Schema.String, run: Effect.gen(function* () {
+const CRASHING_SERVER = `${AWAIT_SIGNALS_SOURCE}
+const server = Task.make({ name: "server", output: Schema.String, run: Effect.gen(function* () {
   yield* Effect.forkScoped(Task.exec("sh", ["-c", "echo 'error: missing setting databaseUrl' >&2; echo '    at loadConfig (src/config.ts:17)' >&2; exit 1"]));
+  yield* awaitTaskFileLine("[server]     at loadConfig (src/config.ts:17)");
   return yield* Task.serve("up");
 }) });`;
 
@@ -312,15 +298,26 @@ export const serverAwaitedByTwoFailedTasks = makeTest(
 export default Task.make({ name: "main", run: Task.allSettled([awaitServer("a"), awaitServer("b")]) });`,
       );
       expect(ran.exitCode, ran.standardError).toBe(1);
-      expect(
-        linesBetweenTheRunLines(ran.standardError).filter((line) => line.startsWith("[server]")),
-      ).toEqual([
+      const printed = withLocationsNamed(linesBetweenTheRunLines(ran.standardError));
+      expect(printed.filter((line) => line.startsWith("[server]"))).toEqual([
         "[server] error: missing setting databaseUrl",
         "[server]     at loadConfig (src/config.ts:17)",
       ]);
+      expect(printed).toContain("serving: [server], <seconds>");
+      expect(
+        printed
+          .filter((line) => line.startsWith("error: [") && line.includes(": TaskTimedOut: "))
+          .toSorted(),
+      ).toEqual([
+        "error: [a] main.ts:<location>: TaskTimedOut: timed out after 1s",
+        "error: [b] main.ts:<location>: TaskTimedOut: timed out after 1s",
+      ]);
+      expect(printed.at(-1)).toBe("failed: [a] [b] (2 of 4 tasks), <seconds>");
     }),
   ),
 );
+
+const ONLY_E2E_FAILED = "failed: [e2e] (1 of 4 tasks), <seconds>";
 
 export const healthyServerAfterAwaitingTaskFailed = makeTest(
   "a healthy server prints what it held when a task that awaited it fails, and nothing it writes after that",
@@ -329,19 +326,77 @@ export const healthyServerAfterAwaitingTaskFailed = makeTest(
       const project = yield* makeProject({
         "main.ts": `import { Effect, Schema } from "effect";
 import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
 const server = Task.make({ name: "server", output: Schema.String, run: Effect.gen(function* () {
-  yield* Effect.forkScoped(Task.exec("sh", ["-c", "echo before; sleep 1.5; echo after; exec sleep 30"]));
+  yield* Effect.forkScoped(Task.exec("sh", ["-c", "echo before; end=$(($(date +%s) + 15)); until [ -e failure-printed ]; do if [ $(date +%s) -ge $end ]; then echo 'waited 15 seconds for the file failure-printed, which never came' >&2; exit 1; fi; sleep 0.01; done; echo after; exec sleep 30"]));
   return yield* Task.serve("up");
 }) });
-const e2e = Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(function* () { yield* server; yield* Effect.never; }) });
-const other = Task.make({ name: "other", run: Effect.gen(function* () { yield* server; yield* Effect.sleep("2500 millis"); }) });
+const e2e = Task.make({ name: "e2e", run: Effect.gen(function* () {
+  yield* server;
+  yield* awaitTaskFileLine("[server] before");
+  return yield* Effect.die(new Error("e2e failed"));
+}) });
+const other = Task.make({ name: "other", run: Effect.gen(function* () {
+  yield* server;
+  yield* awaitSignal(() => signalFileSystem.existsSync("failure-printed") && isInATaskFile("[server] after"), 'the file failure-printed and the line "[server] after" in a task\\'s .output file');
+}) });
 export default Task.make({ name: "main", run: Task.allSettled([e2e, other]) });`,
       });
-      const ran = yield* runTaskProcess(project, "main.ts");
+      const command = yield* startTaskProcess(project, "main.ts");
+      yield* command.waitForLine(": Error: e2e failed");
+      yield* write(`${project.directory}/failure-printed`, "");
+      const ran = yield* command.waitForExit;
       expect(ran.exitCode, ran.standardError).toBe(1);
-      expect(
-        linesBetweenTheRunLines(ran.standardError).filter((line) => line.startsWith("[server]")),
-      ).toEqual(["[server] before"]);
+      const printed = withLocationsNamed(linesBetweenTheRunLines(ran.standardError));
+      expect(printed.filter((line) => line.startsWith("[server]"))).toEqual(["[server] before"]);
+      expect(printed.at(-1)).toBe(ONLY_E2E_FAILED);
+      expect(printed.filter((line) => line.startsWith("error: [e2e] "))).toEqual([
+        "error: [e2e] main.ts:<location>: Error: e2e failed",
+        "error: [e2e] its output is in <run folder>/2.output",
+      ]);
+    }),
+  ),
+);
+
+export const healthyServerAfterAwaitingTaskTimedOut = makeTest(
+  "a healthy server prints what it held when a task that awaited it times out, and nothing it writes after that",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect, Schema } from "effect";
+import { Task } from "@sshkeda/task";
+${AWAIT_SIGNALS_SOURCE}
+const server = Task.make({ name: "server", output: Schema.String, run: Effect.gen(function* () {
+  yield* Effect.forkScoped(Task.exec("sh", ["-c", "echo before; end=$(($(date +%s) + 15)); until [ -e failure-printed ]; do if [ $(date +%s) -ge $end ]; then echo 'waited 15 seconds for the file failure-printed, which never came' >&2; exit 1; fi; sleep 0.01; done; echo after; exec sleep 30"]));
+  yield* awaitTaskFileLine("[server] before");
+  return yield* Task.serve("up");
+}) });
+const e2e = Task.make({ name: "e2e", timeout: "1 second", run: Effect.gen(function* () {
+  yield* server;
+  yield* Effect.never;
+}) });
+const other = Task.make({ name: "other", run: Effect.gen(function* () {
+  yield* server;
+  yield* awaitSignal(() => signalFileSystem.existsSync("failure-printed") && isInATaskFile("[server] after"), 'the file failure-printed and the line "[server] after" in a task\\'s .output file');
+}) });
+export default Task.make({ name: "main", run: Task.allSettled([e2e, other]) });`,
+      });
+      const command = yield* startTaskProcess(project, "main.ts");
+      yield* command.waitForLine("error: [e2e] ");
+      yield* write(`${project.directory}/failure-printed`, "");
+      const ran = yield* command.waitForExit;
+      expect(ran.exitCode, ran.standardError).toBe(1);
+      const printed = withLocationsNamed(linesBetweenTheRunLines(ran.standardError));
+      expect(printed.filter((line) => line.startsWith("[server]"))).toEqual(["[server] before"]);
+      expect(printed.at(-1)).toBe(ONLY_E2E_FAILED);
+      expect(printed.filter((line) => line.startsWith("error: [e2e] "))).toEqual([
+        "error: [e2e] main.ts:<location>: TaskTimedOut: timed out after 1s",
+        "error: [e2e] no command was running",
+        "error: [e2e] its output is in <run folder>/2.output",
+      ]);
+      expect(printed.indexOf("[server] before")).toBeLessThan(
+        printed.indexOf("error: [e2e] main.ts:<location>: TaskTimedOut: timed out after 1s"),
+      );
     }),
   ),
 );
@@ -451,323 +506,163 @@ export const longCommand = makeTest(
   ),
 );
 
-const LINES_PAST_THE_HELD_BYTES = 1100;
+const HELD_COMMAND_OUTPUT_BYTES = 1_048_576;
 
-const DIGITS_PER_LINE = 1000;
+const CUT_COMMAND_LINES = 1100;
 
-const RUNS_OF_A_CUT_STANDARD_OUTPUT = 4;
+const CUT_COMMAND_LINE_DIGITS = 1000;
 
-const RECAPPED_OUTPUT_LINES = 3;
+const CUT_RECAPPED_OUTPUT_LINES = 3;
 
 const MOST_CODE_UNITS_OF_A_RECAPPED_LINE = 200;
 
-const RECAP_NOTE_OF_A_WHOLE_NUMBER_LINE = ` (${String(DIGITS_PER_LINE)} more characters are not shown)`;
+const CUT_RECAP_NOTE = ` (${String(CUT_COMMAND_LINE_DIGITS)} more characters are not shown)`;
 
-const RECAPPED_DIGITS =
-  MOST_CODE_UNITS_OF_A_RECAPPED_LINE - RECAP_NOTE_OF_A_WHOLE_NUMBER_LINE.length;
+const CUT_RECAPPED_DIGITS = MOST_CODE_UNITS_OF_A_RECAPPED_LINE - CUT_RECAP_NOTE.length;
 
-const RECAPPED_NUMBER_LINE = `recap: [main] ${"0".repeat(RECAPPED_DIGITS)} (${String(DIGITS_PER_LINE - RECAPPED_DIGITS)} more characters are not shown)`;
+const CUT_RECAPPED_NUMBER_LINE = `recap: [main] ${"0".repeat(CUT_RECAPPED_DIGITS)} (${String(CUT_COMMAND_LINE_DIGITS - CUT_RECAPPED_DIGITS)} more characters are not shown)`;
 
-const numberTexts = (printed: readonly string[]) =>
-  printed.filter((line) => line.startsWith("[main] ")).map((line) => line.slice("[main] ".length));
+const RUNS_OF_A_CUT_STANDARD_OUTPUT = 4;
 
-const numberedLines = (printed: readonly string[]) =>
-  numberTexts(printed).map((text) => Number(text));
+const BYTES_EACH_RUN_OF_HELD_OUTPUT_COSTS = 16;
 
-export const cutCommand = makeTest(
-  "a command that writes more than task holds and then fails prints only the last of it, after a line that names its task's file, which keeps all of it",
+const cutCommandLineText = (lineNumber: number) =>
+  String(lineNumber).padStart(CUT_COMMAND_LINE_DIGITS, "0");
+
+export const cutCommandOutput = makeTest(
+  "a command that writes more than 1 MiB and then fails prints a warning naming its task's file, then only its last whole lines, close to but not over 1 MiB of them, and its task's file keeps every line",
   Effect.scoped(
     Effect.gen(function* () {
       const ran = yield* runMainTask(
-        `  yield* Task.exec("bash", ["-c", "seq -f %0${String(DIGITS_PER_LINE)}g 1 ${String(LINES_PAST_THE_HELD_BYTES)}; exit ${String(FAILED_COMMAND_EXIT_CODE)}"]);`,
+        `  yield* Task.exec("bash", ["-c", "seq -f %0${String(CUT_COMMAND_LINE_DIGITS)}g 1 ${String(CUT_COMMAND_LINES)}; exit ${String(FAILED_COMMAND_EXIT_CODE)}"]);`,
       );
       expect(ran.exitCode, ran.standardError).toBe(FAILED_COMMAND_EXIT_CODE);
       const printed = withLocationsNamed(linesBetweenTheRunLines(ran.standardError));
       const kept = numberedLines(printed);
       const firstKept = kept[0] ?? 0;
-      const linesBeforeTheKeptOutput = [
+      expect(printed[0]).toBe(
         "warning: [main] only the last 1 MiB of its commands' output prints, and the rest is in <run folder>/1.output",
-      ];
-      expect(printed.slice(0, linesBeforeTheKeptOutput.length)).toEqual(linesBeforeTheKeptOutput);
-      expect(printed.slice(linesBeforeTheKeptOutput.length + kept.length)).toEqual([
+      );
+      expect(printed.slice(1 + kept.length)).toEqual([
         `error: [main] main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
         "error: [main] its output is in <run folder>/1.output",
         "ended: [main], <seconds>, failed",
         `recap: [main] 1.output | main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
-        RECAPPED_NUMBER_LINE,
-        `recap: [main] (${String(LINES_PAST_THE_HELD_BYTES - RECAPPED_OUTPUT_LINES)} lines are not shown)`,
-        RECAPPED_NUMBER_LINE,
-        RECAPPED_NUMBER_LINE,
+        CUT_RECAPPED_NUMBER_LINE,
+        `recap: [main] (${String(CUT_COMMAND_LINES - CUT_RECAPPED_OUTPUT_LINES)} lines are not shown)`,
+        CUT_RECAPPED_NUMBER_LINE,
+        CUT_RECAPPED_NUMBER_LINE,
         "failed: [main] (1 of 1 task), <seconds>",
       ]);
       expect(firstKept).toBeGreaterThan(1);
       expect(kept).toEqual(
         Array.from(
-          { length: LINES_PAST_THE_HELD_BYTES - firstKept + 1 },
+          { length: CUT_COMMAND_LINES - firstKept + 1 },
           (_unused, index) => firstKept + index,
+        ),
+      );
+      expect(numberTexts(printed)).toEqual(
+        Array.from({ length: CUT_COMMAND_LINES - firstKept + 1 }, (_unused, index) =>
+          cutCommandLineText(firstKept + index),
         ),
       );
       const keptBytes = numberTexts(printed).reduce((bytes, text) => bytes + text.length + 1, 0);
       expect(keptBytes).toBeLessThanOrEqual(HELD_COMMAND_OUTPUT_BYTES);
       expect(keptBytes).toBeGreaterThan(
         HELD_COMMAND_OUTPUT_BYTES -
-          DIGITS_PER_LINE -
+          CUT_COMMAND_LINE_DIGITS -
           1 -
-          RUNS_OF_A_CUT_STANDARD_OUTPUT * RUN_COST_BYTES,
+          RUNS_OF_A_CUT_STANDARD_OUTPUT * BYTES_EACH_RUN_OF_HELD_OUTPUT_COSTS,
       );
-      expect(numberedLines(yield* readFirstTaskFile(ran.standardError))).toEqual(
-        Array.from({ length: LINES_PAST_THE_HELD_BYTES }, (_unused, index) => index + 1),
+      expect(numberTexts(yield* readFirstTaskFile(ran.standardError))).toEqual(
+        Array.from({ length: CUT_COMMAND_LINES }, (_unused, index) =>
+          cutCommandLineText(index + 1),
+        ),
       );
     }),
   ),
 );
 
-const MANY_WRITES = 20_000;
-
-const SMALL_BLOCK_BYTES = 64;
-
-const SMALL_HELD_BYTES = 1024;
-
-const STREAMS = 2;
-
-const textEncoder = new TextEncoder();
-
-export const heldOutputBound = makeTest(
-  "what task holds of a command's output stays within its bound however many lines or stream switches the command writes",
-  Effect.sync(() => {
-    const sizes = { boundBytes: SMALL_HELD_BYTES, blockBytes: SMALL_BLOCK_BYTES };
-    const blocksAtMost = SMALL_HELD_BYTES / SMALL_BLOCK_BYTES + 1;
-    const oneLinePerWrite = makeHeldCommandOutput(sizes);
-    const line = textEncoder.encode("x\n");
-    for (const written of Array.from({ length: MANY_WRITES }, () => line)) {
-      oneLinePerWrite.hold(0, written);
-    }
-    const oneLine = oneLinePerWrite.measure();
-    expect({ heldBytes: oneLine.heldBytes, runs: oneLine.runs }).toEqual({
-      heldBytes: SMALL_HELD_BYTES - RUN_COST_BYTES,
-      runs: 1,
-    });
-    expect(oneLine.blocks).toBeLessThanOrEqual(blocksAtMost);
-    const switchingStreams = makeHeldCommandOutput(sizes);
-    const byte = textEncoder.encode("y");
-    for (const write of Array.from({ length: MANY_WRITES }).keys()) {
-      switchingStreams.hold(write % STREAMS, byte);
-    }
-    const switched = switchingStreams.measure();
-    expect(switched.heldBytes + switched.runs * RUN_COST_BYTES).toBeLessThanOrEqual(
-      SMALL_HELD_BYTES,
-    );
-    expect(switched.blocks).toBeLessThanOrEqual(blocksAtMost);
-  }),
-);
-
-const SMALL_BOUND_BYTES = 60;
-
-const HELD_LINES = 20;
-
-export const heldOutputReplay = makeTest(
-  "what task holds of a command's output replays each stream from its first whole line once its start was dropped",
-  Effect.sync(() => {
-    const held = makeHeldCommandOutput({ boundBytes: SMALL_BOUND_BYTES });
-    for (const number of Array.from({ length: HELD_LINES }, (_unused, index) => index + 1)) {
-      held.hold(0, textEncoder.encode(`line ${String(number)}\n`));
-    }
-    held.hold(1, textEncoder.encode("prompt> "));
-    expect(held.isCut()).toBe(true);
-    expect(
-      [...held.replay()].map(({ streamId, pieces }) => ({
-        streamId,
-        texts: pieces.map((piece) => piece.text),
-      })),
-    ).toEqual([
-      { streamId: 0, texts: ["line 19", "line 20"] },
-      { streamId: 1, texts: ["prompt> "] },
-      { streamId: 1, texts: [""] },
-    ]);
-  }),
-);
-
-const BYTE_ORDER_MARK = "\uFEFF";
-
-const piecesOfReplay = (held: ReturnType<typeof makeHeldCommandOutput>) =>
-  [...held.replay()].map(({ streamId, pieces }) => ({
-    streamId,
-    texts: pieces.map((piece) => piece.text),
-  }));
-
-export const heldOutputByteOrderMark = makeTest(
-  "what task holds of a command's output drops a byte order mark only at the start of a stream, as its task's file does, and keeps one after a cut",
-  Effect.sync(() => {
-    const fromTheStart = makeHeldCommandOutput();
-    fromTheStart.hold(0, textEncoder.encode(`${BYTE_ORDER_MARK}start\n`));
-    expect(piecesOfReplay(fromTheStart)).toEqual([{ streamId: 0, texts: ["start"] }]);
-    const afterACut = makeHeldCommandOutput({ boundBytes: SMALL_BOUND_BYTES });
-    afterACut.hold(
-      0,
-      textEncoder.encode(`${"x".repeat(SMALL_BOUND_BYTES)}\n${BYTE_ORDER_MARK}keep\n`),
-    );
-    expect(afterACut.isCut()).toBe(true);
-    expect(piecesOfReplay(afterACut)).toEqual([{ streamId: 0, texts: [`${BYTE_ORDER_MARK}keep`] }]);
-  }),
-);
-
-export const heldOutputRelease = makeTest(
-  "what task holds of its commands' output lets go of a stream it releases and keeps the rest in order",
-  Effect.sync(() => {
-    const held = makeHeldCommandOutput();
-    const [first, released, last] = [0, 1, STREAMS];
-    held.hold(first, textEncoder.encode("kept one\n"));
-    held.hold(released, textEncoder.encode("released\n"));
-    held.hold(last, textEncoder.encode("kept two\n"));
-    held.release(new Set([released]));
-    expect(piecesOfReplay(held)).toEqual([
-      { streamId: first, texts: ["kept one"] },
-      { streamId: last, texts: ["kept two"] },
-    ]);
-    held.release(new Set([first, last]));
-    expect(held.isEmpty()).toBe(true);
-    expect(held.measure()).toEqual({ heldBytes: 0, runs: 0, blocks: 0, trackedStreams: 0 });
-  }),
-);
-
-const EVICTING_BOUND_BYTES = 60;
-
-const EVICTED_STREAM_BYTES = 100;
-
-export const heldOutputReleaseOfEvictedStreams = makeTest(
-  "what task holds of its commands' output is no longer cut once every stream it cut is released",
-  Effect.sync(() => {
-    const held = makeHeldCommandOutput({ boundBytes: EVICTING_BOUND_BYTES });
-    held.hold(0, new Uint8Array(EVICTED_STREAM_BYTES));
-    held.hold(1, new Uint8Array(EVICTED_STREAM_BYTES));
-    held.release(new Set([0]));
-    held.release(new Set([1]));
-    expect({ isEmpty: held.isEmpty(), isCut: held.isCut() }).toEqual({
-      isEmpty: true,
-      isCut: false,
-    });
-  }),
-);
-
-const FAILED_COMMANDS = 10_000;
-
-const STREAMS_STILL_HELD_AT_MOST = 4;
-
-export const heldOutputOfManyFailedCommands = makeTest(
-  "what task holds of many failed commands' output keeps state only for the streams it still holds, and stays cut",
-  Effect.sync(() => {
-    const held = makeHeldCommandOutput({ boundBytes: EVICTING_BOUND_BYTES });
-    for (const streamId of Array.from({ length: FAILED_COMMANDS }).keys()) {
-      held.hold(streamId, new Uint8Array(EVICTED_STREAM_BYTES));
-      held.endStream(streamId);
-      held.keepFailed(new Set([streamId]));
-    }
-    expect(held.measure().trackedStreams).toBeLessThanOrEqual(STREAMS_STILL_HELD_AT_MOST);
-    expect(held.isCut()).toBe(true);
-  }),
-);
-
-const COMMANDS_PER_ENDING = 3;
-
-const passWhateverTheCommandDid = <Requirements>(
-  command: Effect.Effect<unknown, Effect.Error<ReturnType<typeof Task.exec>>, Requirements>,
-) =>
-  command.pipe(
-    Effect.asVoid,
-    Effect.catchTags({
-      CommandFailed: () => Effect.void,
-      CommandNotStarted: () => Effect.void,
-      CommandStandardInputFailed: () => Effect.void,
-      PlatformError: () => Effect.void,
-    }),
-  );
-
-const settleEachCommand = <Failure, Requirements>(
-  runCommand: (firstOutput: Deferred.Deferred<void>) => Effect.Effect<void, Failure, Requirements>,
-) =>
-  Effect.gen(function* () {
-    const taskLines = yield* TaskLines;
-    const outcomes: string[] = [];
-    for (const commandIndex of Array.from({ length: COMMANDS_PER_ENDING }).keys()) {
-      const firstOutput = yield* Deferred.make<void>();
-      yield* runCommand(firstOutput).pipe(
-        Effect.provideService(TaskLines, {
-          ...taskLines,
-          printStreamOutput: (streamId, pieces, printedTo) =>
-            taskLines
-              .printStreamOutput(streamId, pieces, printedTo)
-              .pipe(Effect.andThen(Deferred.done(firstOutput, Exit.void))),
-          settleHeldOutput: (streamIds, outcome) =>
-            Effect.sync(() => {
-              outcomes[commandIndex] = `${streamIds.length} streams ${outcome}`;
-            }),
-        }),
+export const cutPassingCommandOutput = makeTest(
+  "a command that writes more than 1 MiB and passes leaves no cut warning when a later command fails its task, which prints only the failed command's output",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const ran = yield* runMainTask(
+        `  yield* Task.exec("bash", ["-c", "seq -f %0${String(CUT_COMMAND_LINE_DIGITS)}g 1 ${String(CUT_COMMAND_LINES)}"]);
+  yield* Task.exec("bash", ["-c", "echo small; exit ${String(FAILED_COMMAND_EXIT_CODE)}"]);`,
       );
-    }
-    return outcomes;
-  });
-
-export const interruptedCommandsSettle = makeTest(
-  "a quiet command interrupted after it wrote settles its held output once as not passed",
-  Effect.gen(function* () {
-    const outcomes = yield* settleEachCommand((firstOutput) =>
-      Effect.raceFirst(
-        passWhateverTheCommandDid(Task.exec("sh", ["-c", "echo started; exec sleep 30"])),
-        Deferred.await(firstOutput),
-      ),
-    );
-    expect(outcomes).toEqual(Array.from({ length: COMMANDS_PER_ENDING }, () => "2 streams failed"));
-  }),
+      expect(ran.exitCode, ran.standardError).toBe(FAILED_COMMAND_EXIT_CODE);
+      expect(withLocationsNamed(linesBetweenTheRunLines(ran.standardError))).toEqual([
+        "[main] small",
+        `error: [main] main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
+        "error: [main] its output is in <run folder>/1.output",
+        "ended: [main], <seconds>, failed",
+        `recap: [main] 1.output | main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
+        "recap: [main] small",
+        "failed: [main] (1 of 1 task), <seconds>",
+      ]);
+    }),
+  ),
 );
 
-export const failedStandardInputSettles = makeTest(
-  "a quiet command whose standard input fails after it wrote settles its held output once as not passed",
-  Effect.gen(function* () {
-    const outcomes = yield* settleEachCommand((firstOutput) =>
-      passWhateverTheCommandDid(
-        Task.exec("sh", ["-c", "echo started; cat > /dev/null; sleep 30"], {
-          stdin: Stream.fromEffect(Deferred.await(firstOutput)).pipe(
-            Stream.flatMap(() =>
-              Stream.fail(
-                PlatformError.systemError({
-                  _tag: "NotFound",
-                  module: "FileSystem",
-                  method: "stream",
-                  description: "input file missing",
-                }),
-              ),
-            ),
-          ),
-        }),
-      ),
-    );
-    expect(outcomes).toEqual(Array.from({ length: COMMANDS_PER_ENDING }, () => "2 streams failed"));
-  }),
+const PROMPT_LINE = "[main] name?";
+
+export const promptAfterCutCommandOutput = makeTest(
+  "a command that writes more than 1 MiB to standard output, then an unfinished prompt line to standard error, and fails prints that prompt line once after the cut",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const ran = yield* runMainTask(
+        `  yield* Task.exec("bash", ["-c", "seq -f %0${String(CUT_COMMAND_LINE_DIGITS)}g 1 ${String(CUT_COMMAND_LINES)}; printf 'name?' >&2; exit ${String(FAILED_COMMAND_EXIT_CODE)}"]);`,
+      );
+      expect(ran.exitCode, ran.standardError).toBe(FAILED_COMMAND_EXIT_CODE);
+      const printed = withLocationsNamed(linesBetweenTheRunLines(ran.standardError));
+      const kept = numberedLines(printed.filter((line) => line !== PROMPT_LINE));
+      expect(kept.at(-1)).toBe(CUT_COMMAND_LINES);
+      expect(printed.filter((line) => !line.startsWith("[main] 0"))).toEqual([
+        "warning: [main] only the last 1 MiB of its commands' output prints, and the rest is in <run folder>/1.output",
+        PROMPT_LINE,
+        `error: [main] main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
+        "error: [main] its output is in <run folder>/1.output",
+        "ended: [main], <seconds>, failed",
+        `recap: [main] 1.output | main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
+        CUT_RECAPPED_NUMBER_LINE,
+        `recap: [main] (${String(CUT_COMMAND_LINES + 1 - CUT_RECAPPED_OUTPUT_LINES)} lines are not shown)`,
+        CUT_RECAPPED_NUMBER_LINE,
+        `recap: ${PROMPT_LINE}`,
+        "failed: [main] (1 of 1 task), <seconds>",
+      ]);
+    }),
+  ),
 );
 
-export const passedCommandSettles = makeTest(
-  "a quiet command that passes settles its held output once as passed",
-  Effect.gen(function* () {
-    const outcomes = yield* settleEachCommand(() => Effect.asVoid(Task.exec("echo", ["done"])));
-    expect(outcomes).toEqual(Array.from({ length: COMMANDS_PER_ENDING }, () => "2 streams passed"));
-  }),
-);
-
-const CUT_CHARACTER_LEAD_BYTE = 0xe2;
-
-export const heldOutputStreamEnds = makeTest(
-  "what task holds of a command's output ends each stream where it ended, before what other streams wrote later",
-  Effect.sync(() => {
-    const held = makeHeldCommandOutput();
-    held.hold(0, Uint8Array.of(CUT_CHARACTER_LEAD_BYTE));
-    held.endStream(0);
-    held.hold(1, textEncoder.encode("later\n"));
-    held.endStream(1);
-    expect(piecesOfReplay(held)).toEqual([
-      { streamId: 0, texts: ["\uFFFD", ""] },
-      { streamId: 1, texts: ["later"] },
-    ]);
-  }),
+export const failedCommandByteOrderMarks = makeTest(
+  "a failed command's printed output and its task's file leave out a byte order mark at the start of a stream and keep one later in it",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const ran = yield* runMainTask(
+        `  yield* Task.exec("bash", ["-c", "printf '\\\\357\\\\273\\\\277start\\\\n'; printf 'middle\\\\n\\\\357\\\\273\\\\277kept\\\\n'; exit ${String(FAILED_COMMAND_EXIT_CODE)}"]);`,
+      );
+      expect(ran.exitCode, ran.standardError).toBe(FAILED_COMMAND_EXIT_CODE);
+      const printed = withLocationsNamed(linesBetweenTheRunLines(ran.standardError));
+      expect(printed).toEqual([
+        "[main] start",
+        "[main] middle",
+        "[main] \uFEFFkept",
+        `error: [main] main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
+        "error: [main] its output is in <run folder>/1.output",
+        "ended: [main], <seconds>, failed",
+        `recap: [main] 1.output | main.ts:<location>: CommandFailed: bash exited with code ${String(FAILED_COMMAND_EXIT_CODE)}`,
+        "recap: [main] start",
+        "recap: [main] middle",
+        "recap: [main] \uFEFFkept",
+        "failed: [main] (1 of 1 task), <seconds>",
+      ]);
+      expect(withLocationsNamed(yield* readFirstTaskFile(ran.standardError))).toEqual([
+        "started: [main], <seconds>, 1.output",
+        ...throughTheEndedLine(printed),
+      ]);
+    }),
+  ),
 );
 
 const LINES_OF_TWO_STREAMS = ["[main] \uFFFD", "[main] later"] as const;

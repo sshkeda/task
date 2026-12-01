@@ -3,10 +3,8 @@ import { expect } from "bun:test";
 import { Effect } from "effect";
 
 import { exists } from "../shared/access-files.ts";
-import { USAGE_ERROR_EXIT_CODE } from "../shared/exit-codes-of-failures.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
-import { withRunDirectoryNamed, withSecondsNamed } from "../shared/name-output-files.ts";
 import {
   readAttribute,
   readProjectRunsDirectory,
@@ -354,50 +352,6 @@ export const emptyLists = makeTest(
       const helped = yield* runTaskProcess(project, "all.ts", {}, project.directory, ["--help"]);
       expect(helped.exitCode, helped.standardError).toBe(0);
       expect(helped.standardError).toBe("");
-    }),
-  ),
-);
-
-export const logLevelSetting = makeTest(
-  "SSHKEDA_TASK_LOG=error makes a passing run started from a default export print only its summary and run line, and any value but debug, info or error, verbose and trace included, fails with exit 2 before a task starts",
-  Effect.scoped(
-    Effect.gen(function* () {
-      const project = yield* makeProject({
-        "main.ts": `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-export default Task.make({
-  name: "main",
-  run: Effect.gen(function* () {
-    yield* Effect.log("main ran");
-    yield* Effect.promise(() => Bun.write("main-ran", ""));
-  }),
-});
-`,
-      });
-      const quiet = yield* runTaskProcess(project, "main.ts", { SSHKEDA_TASK_LOG: "error" });
-      expect(withSecondsNamed(withRunDirectoryNamed(quiet.standardError, project))).toBe(
-        "run: <run folder>/\npassed: 1 task, <seconds>\nrun: <run folder>/",
-      );
-      expect(quiet.exitCode).toBe(0);
-      expect(yield* exists(`${project.directory}/main-ran`)).toBe(true);
-      const told = yield* runTaskProcess(project, "main.ts", { SSHKEDA_TASK_LOG: "info" });
-      expect(told.standardError).toContain("[main] main ran\n");
-      for (const invalid of ["verbose", "trace", ""]) {
-        const refusedProject = yield* makeProject({
-          "main.ts": `import { Effect } from "effect";
-import { Task } from "@sshkeda/task";
-export default Task.make({ name: "main", run: Effect.promise(() => Bun.write("main-ran", "")).pipe(Effect.asVoid) });
-`,
-        });
-        const refused = yield* runTaskProcess(refusedProject, "main.ts", {
-          SSHKEDA_TASK_LOG: invalid,
-        });
-        expect(refused.standardError).toBe(
-          `error: LogLevelInvalid: SSHKEDA_TASK_LOG is "${invalid}", not debug or info or error`,
-        );
-        expect(refused.exitCode).toBe(USAGE_ERROR_EXIT_CODE);
-        expect(yield* exists(`${refusedProject.directory}/main-ran`)).toBe(false);
-      }
     }),
   ),
 );

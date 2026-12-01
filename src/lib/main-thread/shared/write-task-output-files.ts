@@ -13,7 +13,6 @@ import {
   offerOutputPieces,
   taskLinesPrinterDeferred,
 } from "../../../shared/print-to-standard-error.ts";
-import type { LINE_ORIGINS } from "../../../shared/print-to-standard-error.ts";
 import type { StackFrameBlocks } from "../../../shared/rpc.ts";
 import { TASK_PACKAGE } from "../../../shared/task-package.ts";
 import { describeCutCommandOutput } from "./cut-command-output.ts";
@@ -194,7 +193,7 @@ export const makeTaskOutputFiles = Effect.fn(function* (input: {
     appendTaskOutput(taskName, [OutputToJoin.cases.Line.make({ text })]);
   const printTaskLines = (taskName: string, lines: string) =>
     appendTaskLines(taskName, lines).pipe(
-      Effect.andThen(offerLines("runner", lines)),
+      Effect.andThen(offerLines("printed", lines)),
       oneLineAtATime.withPermits(1),
     );
   yield* Deferred.succeed(taskLinesPrinterDeferred, printTaskLines);
@@ -216,7 +215,7 @@ export const makeTaskOutputFiles = Effect.fn(function* (input: {
       if (heldOutput.isCut()) {
         const filePath = yield* findWrittenFilePath(taskName);
         yield* offerLines(
-          "task",
+          "printed",
           labelLine("warning", taskName, describeCutCommandOutput(filePath)),
         );
       }
@@ -280,7 +279,7 @@ export const makeTaskOutputFiles = Effect.fn(function* (input: {
         yield* appendNewStackFrames(taskName);
         const line = labelLine("error", taskName, `its output is in ${file.filePath}`);
         yield* appendTaskLines(taskName, line);
-        yield* offerLines("runner", line);
+        yield* offerLines("printed", line);
       }
     });
   const endTask = (taskName: string) =>
@@ -316,7 +315,7 @@ export const makeTaskOutputFiles = Effect.fn(function* (input: {
       return appendTaskOutput(
         taskName,
         lineList.map((text) => OutputToJoin.cases.Line.make({ text })),
-      ).pipe(Effect.andThen(offerLineList("task", lineList)), oneLineAtATime.withPermits(1));
+      ).pipe(Effect.andThen(offerLineList("printed", lineList)), oneLineAtATime.withPermits(1));
     },
     printStreamOutput: (
       taskName: string,
@@ -357,7 +356,7 @@ export const makeTaskOutputFiles = Effect.fn(function* (input: {
       taskName: string,
       makeLine: (fileName: string | null) => Effect.Effect<string, Failure, Requirements>,
       endsTheTask: boolean,
-      origin: (typeof LINE_ORIGINS)[number],
+      origin: Parameters<typeof offerLines>[0],
     ) =>
       (endsTheTask
         ? endTask(taskName)
@@ -407,7 +406,7 @@ export const makeTaskOutputFiles = Effect.fn(function* (input: {
         }
         yield* appendNewStackFrames(taskName);
         yield* appendTaskLines(taskName, errorLines);
-        yield* offerLines("runner", errorLines);
+        yield* offerLines("printed", errorLines);
         if (!withOutput) {
           return;
         }
@@ -434,7 +433,7 @@ export const makeTaskOutputFiles = Effect.fn(function* (input: {
             fileSystem,
             recapLines.map((line) => line.slice("recap: ".length)),
           );
-          yield* offerLines("runner", recapLines.join("\n"));
+          yield* offerLines("printed", recapLines.join("\n"));
         }
       }).pipe(oneLineAtATime.withPermits(1)),
     whyIncomplete: Ref.get(whyIncomplete),
@@ -472,7 +471,7 @@ const printTaskProgress = (
   label: "ended" | "started",
   taskName: string,
   describeTheTask: (fileName: string | null) => readonly string[],
-  origin: (typeof LINE_ORIGINS)[number],
+  origin: Parameters<typeof offerLines>[0],
 ) =>
   Effect.gen(function* () {
     const { runStartedAtMilliseconds } = yield* RunRootTaskConfig;
@@ -505,4 +504,4 @@ export const printTaskStart = (taskName: string) =>
   );
 
 export const printTaskEnd = (taskName: string, state: string) =>
-  printTaskProgress("ended", taskName, () => [state], state === "passed" ? "progress" : "task");
+  printTaskProgress("ended", taskName, () => [state], state === "passed" ? "progress" : "printed");

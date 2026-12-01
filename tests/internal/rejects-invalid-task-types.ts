@@ -3,6 +3,7 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect } from "effect";
 
+import packageJson from "../../package.json" with { type: "json" };
 import { read } from "../shared/access-files.ts";
 import { encodeJson } from "../shared/encode-json.ts";
 import { failureAsValue } from "../shared/failure-as-value.ts";
@@ -317,7 +318,9 @@ export const inferredDeclarations = makeTest(
             declaration: true,
             emitDeclarationOnly: true,
             outDir: "declarations",
-            paths: { "@sshkeda/task/errors": [`${repository}/src/lib/errors/index.ts`] },
+            paths: {
+              "@sshkeda/task/errors": [`${repository}/${packageJson.exports["./errors"]}`],
+            },
           },
           include: ["options.ts", "main.ts"],
         }),

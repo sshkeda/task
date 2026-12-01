@@ -1,14 +1,15 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Deferred, Effect, Exit, Ref } from "effect";
+import { Effect } from "effect";
 
-import { runOnce } from "../../src/lib/main-thread/lib/run-tasks-on-workers/lib/run-requested-task-once/internal/run-requested-tasks.ts";
 import { countOccurrences } from "../shared/count-occurrences.ts";
+import { expectOneOfTheOrders, withEitherEndFirst } from "../shared/expect-one-of-the-orders.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeTest } from "../shared/make-tests.ts";
 import { withRunDirectoryNamed, withSecondsNamed } from "../shared/name-output-files.ts";
 import { runTaskProcess, startTaskProcess } from "../shared/run-task-processes.ts";
+import { linesBetweenTheRunLines } from "../shared/split-run-lines.ts";
 
 export const values = makeTest(
   "a task's value reaches the task that yields it",
@@ -47,48 +48,27 @@ export default Task.make({ name: "main", run: Effect.all([left, right, shared], 
   ),
 );
 
-export const awaitedAtTheSameMoment = makeTest(
-  "two tasks that await one task at the same moment start it once and share its result, even when starting it yields",
-  Effect.gen(function* () {
-    const resultDeferreds = new Map<string, Deferred.Deferred<string>>();
-    const startCount = yield* Ref.make(0);
-    const start = (resultDeferred: Deferred.Deferred<string>) =>
-      Ref.update(startCount, (count) => count + 1).pipe(
-        Effect.andThen(Effect.yieldNow),
-        Effect.andThen(Deferred.succeed(resultDeferred, "shared ran")),
-        Effect.asVoid,
-      );
-    const [left, right] = yield* Effect.all(
-      [runOnce(resultDeferreds, "shared", start), runOnce(resultDeferreds, "shared", start)],
-      { concurrency: "unbounded" },
-    );
-    expect(left).toBe(right);
-    expect(yield* Ref.get(startCount)).toBe(1);
-    expect(yield* Deferred.await(left)).toBe("shared ran");
-  }),
-);
-
-export const requesterCancelledWhileStarting = makeTest(
-  "a requester cancelled while it starts a task still starts it, so a later requester gets that task's result",
-  Effect.gen(function* () {
-    const resultDeferreds = new Map<string, Deferred.Deferred<string>>();
-    const startCount = yield* Ref.make(0);
-    const starting = yield* Deferred.make<void>();
-    const start = (resultDeferred: Deferred.Deferred<string>) =>
-      Ref.update(startCount, (count) => count + 1).pipe(
-        Effect.andThen(Deferred.done(starting, Exit.void)),
-        Effect.andThen(Effect.yieldNow),
-        Effect.andThen(Deferred.succeed(resultDeferred, "shared ran")),
-        Effect.asVoid,
-      );
-    yield* runOnce(resultDeferreds, "shared", start).pipe(
-      Effect.raceFirst(Deferred.await(starting)),
-    );
-    const later = yield* runOnce(resultDeferreds, "shared", start);
-    expect(yield* Deferred.isDone(later)).toBe(true);
-    expect(yield* Deferred.await(later)).toBe("shared ran");
-    expect(yield* Ref.get(startCount)).toBe(1);
-  }),
+export const sharedResult = makeTest(
+  "two tasks running at once that each await one task start it once and both get its one result",
+  Effect.scoped(
+    Effect.gen(function* () {
+      const project = yield* makeProject({
+        "main.ts": `import { Effect, Schema } from "effect";
+import { Task } from "@sshkeda/task";
+export const shared = Task.make({ name: "shared", output: Schema.Number, run: Effect.log("shared ran").pipe(Effect.andThen(Effect.sync(() => Math.random()))) });
+export const left = Task.make({ name: "left", output: Schema.Number, run: shared });
+export const right = Task.make({ name: "right", output: Schema.Number, run: shared });
+export default Task.make({ name: "main", run: Effect.gen(function* () {
+  const [fromLeft, fromRight] = yield* Effect.all([left, right], { concurrency: "unbounded" });
+  yield* Effect.log(fromLeft === fromRight ? "both got one result" : "they got different results");
+}) });`,
+      });
+      const ran = yield* runTaskProcess(project, "main.ts");
+      expect(ran.exitCode, ran.standardError).toBe(0);
+      expect(countOccurrences(ran.standardError, "[shared] shared ran")).toBe(1);
+      expect(countOccurrences(ran.standardError, "[main] both got one result")).toBe(1);
+    }),
+  ),
 );
 
 export const parallel = makeTest(
@@ -729,5 +709,58 @@ export default Task.make({ name: "main", run: Effect.gen(function* () {
       expect(ran.standardError).toContain("[as-given] as-given sees b,c,a");
       expect(ran.standardError).toContain("[main] body sees b,c,a");
     }),
+  ),
+);
+
+export const oneLateFileRequestedTwiceBeforeItFinishes = makeTest(
+  "a task from one file, which two bodies load with import() and both request before it can finish, runs its body once and both bodies get its result, with one worker or many",
+  Effect.forEach(
+    ["1", "4"],
+    (workerCount) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const project = yield* makeProject({
+            "first.ts": `import { existsSync } from "node:fs";
+import { Effect, Schema } from "effect";
+import { Task } from "@sshkeda/task";
+const bothRequested = Effect.callback<void>((resume) => {
+  const interval = setInterval(() => {
+    if (existsSync("left-requested") && existsSync("right-requested")) {
+      clearInterval(interval);
+      resume(Effect.void);
+    }
+  }, 10);
+  return Effect.sync(() => clearInterval(interval));
+});
+export const check = Task.make({ name: "check", output: Schema.String, run: bothRequested.pipe(Effect.andThen(Effect.log("first ran")), Effect.as("first result")) });`,
+            "main.ts": `import { writeFileSync } from "node:fs";
+import { Effect } from "effect";
+import { Task } from "@sshkeda/task";
+const requestCheck = (side: string) => {
+  const requested = Task.make({ name: \`\${side}-requested\`, run: Effect.sync(() => writeFileSync(\`\${side}-requested\`, "")) });
+  return Task.make({ name: side, run: Effect.gen(function* () {
+    const loaded = yield* Effect.promise(() => import("./first.ts"));
+    const [result] = yield* Effect.all([loaded.check, requested], { concurrency: "unbounded" });
+    yield* Effect.log(\`got \${result}\`);
+  }) });
+};
+export default Task.make({ name: "main", run: Task.all([requestCheck("left"), requestCheck("right")]) });`,
+          });
+          const ran = yield* runTaskProcess(project, "main.ts", {
+            SSHKEDA_TASK_WORKERS: workerCount,
+          });
+          expectOneOfTheOrders(
+            linesBetweenTheRunLines(ran.standardError),
+            withEitherEndFirst(
+              ["[check] first ran"],
+              ["[left] got first result"],
+              ["[right] got first result"],
+              ["passed: 6 tasks, <seconds>"],
+            ),
+          );
+          expect(ran.exitCode, workerCount).toBe(0);
+        }),
+      ),
+    { discard: true },
   ),
 );

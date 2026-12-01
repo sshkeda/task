@@ -248,6 +248,19 @@ export const TaskRequestRefusal = Schema.Union([
 
 export const TaskRequestFailure = Schema.Union([AwaitedTaskFailed, TaskRequestRefusal]);
 
+const decodeDefect = Schema.decodeUnknownOption(Schema.Defect());
+
+export class TaskFileImportThrew extends Schema.TaggedError<TaskFileImportThrew>()(
+  "TaskFileImportThrew",
+  { thrown: Schema.Json },
+) {
+  public get defect() {
+    return Option.getOrElse(decodeDefect(this.thrown), () => this.thrown);
+  }
+}
+
+export const AnsweredTaskRequestFailure = Schema.Union([TaskRequestFailure, TaskFileImportThrew]);
+
 export class TaskCleanupFailed extends Schema.TaggedError<TaskCleanupFailed>()(
   "TaskCleanupFailed",
   { ...REPORTED_FAILURE_FIELDS, ...TASK_ERROR_FIELDS },

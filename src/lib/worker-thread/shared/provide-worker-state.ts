@@ -26,6 +26,7 @@ import {
   MainThreadRpcRequest,
   MessageFromMainThreadRpcServer,
   TaskEvent,
+  TaskFiberResult,
   WorkerLine,
   WorkerData,
   WorkerInitialMessage,
@@ -88,24 +89,51 @@ const makeTaskBodyFiberTracker = (
     const taskBodyFibersByTaskName = yield* FiberMap.make<string>();
     const taskNamesAskedToStop = new Set<string>();
     const taskNamesWithStartedBody = new Set<string>();
+    const taskNamesWithArrivedStart = new Set<string>();
+    const taskNamesStoppedBeforeStart = new Set<string>();
     const lifetimeScope = yield* Effect.scope;
     return {
       startTaskBodyFiber: <Success, Failure, Services>(
         taskName: string,
         effect: Effect.Effect<Success, Failure, Services>,
-      ) => FiberMap.run(taskBodyFibersByTaskName, taskName, effect).pipe(Effect.asVoid),
-      requestTaskBodyInterruption: (taskName: string) =>
-        Effect.gen(function* () {
-          taskNamesAskedToStop.add(taskName);
-          yield* reportToMainThread(
-            taskNamesWithStartedBody.has(taskName)
-              ? TaskEvent.cases.TaskFiberStartedCleanUp.make({ taskName })
-              : TaskEvent.cases.TaskFiberStoppedBeforeBody.make({ taskName }),
-          );
-          const bodyFiber = FiberMap.getUnsafe(taskBodyFibersByTaskName, taskName);
-          if (Option.isSome(bodyFiber)) {
-            yield* Effect.forkIn(Fiber.interrupt(bodyFiber.value), lifetimeScope);
+      ) =>
+        Effect.suspend(() => {
+          if (taskNamesStoppedBeforeStart.has(taskName)) {
+            return Effect.void;
           }
+          taskNamesWithArrivedStart.add(taskName);
+          return FiberMap.run(taskBodyFibersByTaskName, taskName, effect).pipe(Effect.asVoid);
+        }),
+      requestTaskBodyInterruption: (taskName: string) =>
+        Effect.suspend(() => {
+          if (taskNamesStoppedBeforeStart.has(taskName)) {
+            return Effect.void;
+          }
+          taskNamesAskedToStop.add(taskName);
+          const isStoppedBeforeStart = !taskNamesWithArrivedStart.has(taskName);
+          if (isStoppedBeforeStart) {
+            taskNamesStoppedBeforeStart.add(taskName);
+          }
+          return Effect.gen(function* () {
+            yield* reportToMainThread(
+              taskNamesWithStartedBody.has(taskName)
+                ? TaskEvent.cases.TaskFiberStartedCleanUp.make({ taskName })
+                : TaskEvent.cases.TaskFiberStoppedBeforeBody.make({ taskName }),
+            );
+            if (isStoppedBeforeStart) {
+              yield* reportToMainThread(
+                TaskEvent.cases.TaskFiberEnded.make({
+                  taskName,
+                  result: TaskFiberResult.cases.Interrupted.make({}),
+                }),
+              );
+              return;
+            }
+            const bodyFiber = FiberMap.getUnsafe(taskBodyFibersByTaskName, taskName);
+            if (Option.isSome(bodyFiber)) {
+              yield* Effect.forkIn(Fiber.interrupt(bodyFiber.value), lifetimeScope);
+            }
+          });
         }),
       wasAskedToStop: (taskName: string) => Effect.sync(() => taskNamesAskedToStop.has(taskName)),
       recordBodyStarted: (taskName: string) =>
@@ -114,7 +142,8 @@ const makeTaskBodyFiberTracker = (
         }),
       forkInWorkerScope: <Success, Failure, Services>(
         effect: Effect.Effect<Success, Failure, Services>,
-      ) => Effect.forkIn(effect, lifetimeScope),
+        options?: { readonly startImmediately: boolean },
+      ) => Effect.forkIn(effect, lifetimeScope, options),
     };
   });
 

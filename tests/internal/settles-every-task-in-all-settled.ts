@@ -368,7 +368,7 @@ export default Task.make({ name: "main", run: Task.allSettled([pipeline, lint]) 
       expect(recordedStates).toEqual({
         build: "failed",
         pipeline: "failed",
-        blocked: "cancelled",
+        blocked: "stopped",
         lint: "passed",
         main: "failed",
       });

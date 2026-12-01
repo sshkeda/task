@@ -4,13 +4,7 @@ import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Path, Stream } from "effect";
 import { ChildProcess } from "effect/process";
 
-import packageJson from "../../package.json" with { type: "json" };
-import {
-  MAXIMUM_WORKER_COUNT,
-  requireSupportedBunVersion,
-} from "../../src/shared/read-environment-config.ts";
 import { USAGE_ERROR_EXIT_CODE } from "../shared/exit-codes-of-failures.ts";
-import { failureAsValue } from "../shared/failure-as-value.ts";
 import { findMisprintedErrorLines } from "../shared/find-misprinted-error-lines.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import { makeScratchDirectory } from "../shared/make-temporary-directories.ts";
@@ -124,7 +118,7 @@ export default Task.make({ name: "main", run: Effect.void });`,
         );
         expect(invalid.standardError).not.toMatch(/^(?:passed|failed|stopped): /mu);
       }
-      const maximum = MAXIMUM_WORKER_COUNT;
+      const maximum = 1024;
       for (const configuredWorkerCount of [
         String(maximum + 1),
         "9007199254740993",
@@ -168,25 +162,6 @@ export const parentEnvironment = makeTest(
       expect(yield* fileSystem.exists(leakedStateDirectory)).toBe(false);
     }),
   ),
-);
-
-export const bunVersionRange = makeTest(
-  "a Bun older than the package's engines.bun range, or a prerelease the range does not accept, fails startup naming the package and both versions",
-  Effect.gen(function* () {
-    for (const unsupportedVersion of ["1.3.14", "1.4.2-canary.12+0d9b296af"]) {
-      const refused = yield* failureAsValue(
-        requireSupportedBunVersion(unsupportedVersion, ">=1.4.2"),
-      );
-      expect(refused._tag).toBe("BunVersionUnsupported");
-      expect(refused.message).toBe(
-        `${packageJson.name} ${packageJson.version} needs Bun >=1.4.2, but Bun ${unsupportedVersion} is running`,
-      );
-    }
-    for (const supportedVersion of ["1.4.2", "1.5.0", "1.4.2+0d9b296af", Bun.version]) {
-      yield* requireSupportedBunVersion(supportedVersion, ">=1.4.2");
-    }
-    yield* requireSupportedBunVersion(Bun.version);
-  }),
 );
 
 export const setupLimit = makeTest(

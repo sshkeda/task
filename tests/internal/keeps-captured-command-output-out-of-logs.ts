@@ -3,7 +3,6 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Redacted } from "effect";
 
-import { TASK_STATE_DIRECTORY_NAME } from "../../src/shared/names-from-package-json.ts";
 import { failureAsValue } from "../shared/failure-as-value.ts";
 import { makeProject } from "../shared/make-projects.ts";
 import type { makeProjectUsingTaskFrom } from "../shared/make-projects.ts";
@@ -28,7 +27,7 @@ const readStateDirectoryFiles = (
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    const directory = `${project.home}/${TASK_STATE_DIRECTORY_NAME}`;
+    const directory = `${project.home}/.sshkeda-task`;
     const files = yield* Effect.forEach(
       yield* fileSystem.readDirectory(directory, { recursive: true }),
       (path) =>
@@ -138,6 +137,10 @@ export default Task.make({ name: "main", run: Task.exec("sh", ["-c", "${PRINT_FA
 
 const ROOT_TASK_COMMAND_EXIT_CODE = 4;
 
+const CAUGHT_LINE = "[main] caught checked broken";
+
+const LINES_OF_TWO_STREAMS = ["[main] checked", "[main] broken"] as const;
+
 const CONSUMER_SECRET_OPTION_SOURCE = `import { Effect, Redacted } from "effect";
 import { Task } from "@sshkeda/task";
 export default Task.make({ name: "main", run: Effect.gen(function* () {
@@ -161,24 +164,27 @@ export const defaultOutputLogs = makeTest(
       const project = yield* makeProject({ "main.ts": CONSUMER_SECRET_OPTION_SOURCE });
       const ran = yield* runTaskProcess(project, "main.ts");
       expect(ran.exitCode, ran.standardError).toBe(ROOT_TASK_COMMAND_EXIT_CODE);
-      expect(withSecondsNamed(withRunDirectoryNamed(ran.standardError, project))).toBe(
-        [
-          "run: <run folder>/",
-          "[main] printed line",
-          String.raw`[main] returned ["default line\n","not secret line\n","printed line\n","captured line\n"]`,
-          "[main] caught checked broken",
-          "[main] checked",
-          "[main] broken",
-          "[main] failed",
-          `error: [main] main.ts:12:15: CommandFailed: sh exited with code ${ROOT_TASK_COMMAND_EXIT_CODE}`,
-          "error: [main] its output is in <run folder>/1.output",
-          "ended: [main], <seconds>, failed",
-          `recap: [main] 1.output | main.ts:12:15: CommandFailed: sh exited with code ${ROOT_TASK_COMMAND_EXIT_CODE}`,
-          "recap: [main] failed",
-          "failed: [main] (1 of 1 task), <seconds>",
-          "run: <run folder>/",
-        ].join("\n"),
+      const printed = withSecondsNamed(withRunDirectoryNamed(ran.standardError, project)).split(
+        "\n",
       );
+      const caughtAt = printed.indexOf(CAUGHT_LINE) + 1;
+      const outputLines = printed.slice(caughtAt, caughtAt + LINES_OF_TWO_STREAMS.length);
+      expect(outputLines.toSorted()).toEqual(LINES_OF_TWO_STREAMS.toSorted());
+      expect(printed).toEqual([
+        "run: <run folder>/",
+        "[main] printed line",
+        String.raw`[main] returned ["default line\n","not secret line\n","printed line\n","captured line\n"]`,
+        CAUGHT_LINE,
+        ...outputLines,
+        "[main] failed",
+        `error: [main] main.ts:12:15: CommandFailed: sh exited with code ${ROOT_TASK_COMMAND_EXIT_CODE}`,
+        "error: [main] its output is in <run folder>/1.output",
+        "ended: [main], <seconds>, failed",
+        `recap: [main] 1.output | main.ts:12:15: CommandFailed: sh exited with code ${ROOT_TASK_COMMAND_EXIT_CODE}`,
+        "recap: [main] failed",
+        "failed: [main] (1 of 1 task), <seconds>",
+        "run: <run folder>/",
+      ]);
     }),
   ),
 );

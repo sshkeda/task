@@ -9,4 +9,8 @@ export const makeTaskBodyRecord = () => ({
   returnedBeforeCleanup: false,
   causeReportedBeforeCleanup: Option.none<Cause.Cause<unknown>>(),
   hasEnded: false,
+  refusedAsMadeIn: Option.none<{
+    readonly location: string | undefined;
+    readonly definitionFiles: readonly [string, string];
+  }>(),
 });

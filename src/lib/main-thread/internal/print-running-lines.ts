@@ -2,13 +2,10 @@ import { Clock, Duration, Effect, Ref } from "effect";
 
 import { formatSeconds } from "../../../shared/format-seconds.ts";
 import { labelLine, nameTask } from "../../../shared/label-lines.ts";
-import { cutToCodeUnits } from "./cut-to-code-units.ts";
 
 export const QUIET_MILLISECONDS_BEFORE_A_RUNNING_LINE = 60_000;
 
 const MOST_NAMED_RUNNING_TASKS = 3;
-
-const MOST_CODE_UNITS_OF_A_RUNNING_TASK_NAME = 60;
 
 export const formatRunningLine = (run: {
   readonly isStopping: boolean;
@@ -25,16 +22,18 @@ export const formatRunningLine = (run: {
   );
   const named = longestFirst
     .slice(0, MOST_NAMED_RUNNING_TASKS)
-    .map(
-      ({ taskName, milliseconds }) =>
-        `${nameTask(cutToCodeUnits(taskName, MOST_CODE_UNITS_OF_A_RUNNING_TASK_NAME))} ${formatSeconds(milliseconds)}`,
-    );
+    .map(({ taskName, milliseconds }) => `${nameTask(taskName)} ${formatSeconds(milliseconds)}`);
   const unnamedCount = longestFirst.length - named.length;
   const done = `(${run.endedTaskCount} ${run.endedTaskCount === 1 ? "task" : "tasks"} done)`;
-  return labelLine(
-    "running",
-    null,
-    `${[...named, ...(unnamedCount === 0 ? [] : [`and ${unnamedCount} more`]), done].join(" ")}, ${formatSeconds(run.runMilliseconds)}`,
+  const last = named.length - 1;
+  return named.map((task, index) =>
+    labelLine(
+      "running",
+      null,
+      index === last
+        ? `${[task, ...(unnamedCount === 0 ? [] : [`and ${unnamedCount} more`]), done].join(" ")}, ${formatSeconds(run.runMilliseconds)}`
+        : task,
+    ),
   );
 };
 
@@ -49,8 +48,8 @@ export const printRunningLinesWhileQuiet = (options: {
     readonly lastEndedAtMilliseconds: number;
     readonly awaitChange: Effect.Effect<void>;
   }>;
-  readonly describe: (nowMilliseconds: number) => Effect.Effect<string | null>;
-  readonly print: (line: string) => Effect.Effect<void>;
+  readonly describe: (nowMilliseconds: number) => Effect.Effect<readonly string[] | null>;
+  readonly print: (lines: readonly string[]) => Effect.Effect<void>;
 }) =>
   Effect.gen(function* () {
     const lastCheckedAt = yield* Ref.make(yield* Clock.currentTimeMillis);
@@ -80,9 +79,9 @@ export const printRunningLinesWhileQuiet = (options: {
         return;
       }
       yield* Ref.set(lastCheckedAt, nowMilliseconds);
-      const line = yield* options.describe(nowMilliseconds);
-      if (line !== null) {
-        yield* options.print(line);
+      const lines = yield* options.describe(nowMilliseconds);
+      if (lines !== null) {
+        yield* options.print(lines);
       }
     });
     return yield* Effect.forever(checkOnceQuietLongEnough);

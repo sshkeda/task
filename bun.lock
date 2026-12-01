@@ -9,10 +9,10 @@
       },
       "devDependencies": {
         "@effect/tsgo": "0.67.4",
-        "@sshkeda/check": "4.4.0",
+        "@sshkeda/check": "4.5.2",
         "@sshkeda/task": "file:.",
         "@types/bun": "1.4.3",
-        "effect": "4.1.0",
+        "effect": "4.1.5",
         "typescript": "7.0.2",
       },
       "peerDependencies": {
@@ -179,7 +179,7 @@
 
     "@oxlint/plugins": ["@oxlint/plugins@1.88.0", "", {}, "sha512-G2xbfWTrbqYRhR/vfeKNMQf/sS3/ti0iKJAAkRxHuXWZH/hne/dyIb9QKk5LuR6cJLARxsL6FMoAYmfspd74MQ=="],
 
-    "@sshkeda/check": ["@sshkeda/check@4.4.0", "", { "dependencies": { "@effect/platform-bun": "4.1.0", "@effect/tsgo": "0.67.4", "@oxlint/plugins": "1.88.0", "@sshkeda/task": "2.0.0", "oxc-parser": "0.153.0", "oxc-resolver": "11.24.2", "oxlint": "1.88.0", "oxlint-tsgolint": "7.0.2005", "typescript": "7.0.2" }, "peerDependencies": { "effect": "^4.1.0" }, "bin": { "check": "scripts/check.ts" } }, "sha512-yf143oJocnKm2wgmmdMK0KcA+0EWs/IRzKgZGAefiiNi0cFJ6NQgeIfCd9KsIHYSf4hHT6aErU+62lyGnAXevA=="],
+    "@sshkeda/check": ["@sshkeda/check@4.5.2", "", { "dependencies": { "@effect/platform-bun": "4.1.0", "@effect/tsgo": "0.67.4", "@oxlint/plugins": "1.88.0", "@sshkeda/task": "3.1.0", "oxc-parser": "0.153.0", "oxc-resolver": "11.24.2", "oxlint": "1.88.0", "oxlint-tsgolint": "7.0.2005", "typescript": "7.0.2" }, "peerDependencies": { "effect": "^4.1.0" }, "bin": { "check": "scripts/check.ts" } }, "sha512-UxYRk8Elk/86sXzMRin/i15GECrU72TWIvFjKC3ePO4oHxS779ZIkfRnGgEJOqVmJUhZVqcuPu9CDhzPILpuXA=="],
 
     "@sshkeda/task": ["@sshkeda/task@root:", {}],
 
@@ -233,7 +233,7 @@
 
     "bun-types": ["bun-types@1.4.3", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-tinRJNGOmUN+tEAsn2y2e942n9JHRHR42iUYzDH75NmhJqVBokGSQkkfSFdNWwsANIdrK6ACH9t01M452YyTwg=="],
 
-    "effect": ["effect@4.1.0", "", {}, "sha512-lGx2MJJyrXA8RZb2UpQ/0Nkb5Utaimby7oD92+18noBxLPE85IFOvptdzau8dvcxAOwfwHo9iqapbKeFzqQM/Q=="],
+    "effect": ["effect@4.1.5", "", {}, "sha512-xyR20KhQI0vg2gD8ILUSQRTTESEYJ0JKdP+QD8J37xbwPTqXRxFM/l0+vUVD9fuSvoYruoTqyt33C4FZv1s4TQ=="],
 
     "oxc-parser": ["oxc-parser@0.153.0", "", { "dependencies": { "@oxc-project/types": "^0.153.0" }, "optionalDependencies": { "@oxc-parser/binding-android-arm-eabi": "0.153.0", "@oxc-parser/binding-android-arm64": "0.153.0", "@oxc-parser/binding-darwin-arm64": "0.153.0", "@oxc-parser/binding-darwin-x64": "0.153.0", "@oxc-parser/binding-freebsd-x64": "0.153.0", "@oxc-parser/binding-linux-arm-gnueabihf": "0.153.0", "@oxc-parser/binding-linux-arm-musleabihf": "0.153.0", "@oxc-parser/binding-linux-arm64-gnu": "0.153.0", "@oxc-parser/binding-linux-arm64-musl": "0.153.0", "@oxc-parser/binding-linux-ppc64-gnu": "0.153.0", "@oxc-parser/binding-linux-riscv64-gnu": "0.153.0", "@oxc-parser/binding-linux-riscv64-musl": "0.153.0", "@oxc-parser/binding-linux-s390x-gnu": "0.153.0", "@oxc-parser/binding-linux-x64-gnu": "0.153.0", "@oxc-parser/binding-linux-x64-musl": "0.153.0", "@oxc-parser/binding-openharmony-arm64": "0.153.0", "@oxc-parser/binding-win32-arm64-msvc": "0.153.0", "@oxc-parser/binding-win32-ia32-msvc": "0.153.0", "@oxc-parser/binding-win32-x64-msvc": "0.153.0" } }, "sha512-cEnpyyV1OJRXv++SFNw0z8i+2o/cr88rVLaOYJafELDoHM5yHvCAbwGRLvxuany6SNLcbblSMUyZaGzH+quSYg=="],
 
@@ -251,6 +251,6 @@
 
     "ws": ["ws@8.22.0", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="],
 
-    "@sshkeda/check/@sshkeda/task": ["@sshkeda/task@2.0.0", "", { "dependencies": { "@effect/platform-bun": "^4.1.0" }, "peerDependencies": { "effect": "^4.1.0" } }, "sha512-BvqVfW8fdNtLbzolZzA1HWiv/4P0sNc7esF3Ay68zRp5m7rt9CtoFPkfU2NFxK3S3XnWzTsVLGOqQEhSeW+KWA=="],
+    "@sshkeda/check/@sshkeda/task": ["@sshkeda/task@3.1.0", "", { "dependencies": { "@effect/platform-bun": "^4.1.0" }, "peerDependencies": { "effect": "^4.1.0" } }, "sha512-Lt36p3I6Kqn4Kbaty/fu/1jC64JGy2L2Xe+EJagzGy9KDM1ijO7B5myyfhpQ4FoRiDc5Ek8TGAlUhhKGhLeoRQ=="],
   }
 }

@@ -1,6 +1,6 @@
 import { Array as Arrays, Effect, Schema, SchemaAST, SchemaIssue } from "effect";
 
-import { CommandLineFlags } from "../../../shared/mark-task-worker-thread-contexts.ts";
+import { TaskBody } from "../../../shared/mark-task-worker-thread-contexts.ts";
 import {
   FlagGivenTwice,
   FlagInvalid,
@@ -239,7 +239,7 @@ export const readTaskFlags = <
 >(
   taskName: string,
   flags: Flags,
-) => CommandLineFlags.use((values) => decodeTaskFlags(taskName, flags, values));
+) => TaskBody.use((body) => decodeTaskFlags(taskName, flags, body?.flags ?? {}));
 
 const describeFlag = (flag: Effect.Success<ReturnType<typeof checkDeclaredFlags>>[number]) =>
   flag.type.isBoolean

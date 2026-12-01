@@ -1,4 +1,4 @@
-import { Cause, Clock, Effect, Layer, Ref } from "effect";
+import { Cause, Clock, Effect, Layer } from "effect";
 import type { Queue } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { OtlpExporter, OtlpSerialization } from "effect/observability";
@@ -13,10 +13,9 @@ import { TaskRunsLive } from "../lib/run-tasks-on-workers/index.ts";
 import { DiscoveredTasksLive } from "../shared/provide-discovered-tasks.ts";
 import { ProcessGroupsLive } from "../shared/provide-process-groups.ts";
 import { RunRootTaskConfigLive } from "../shared/provide-run-root-task-config.ts";
-import { StopState } from "../shared/provide-stop-state.ts";
+import { formatRunLine, StopState } from "../shared/provide-stop-state.ts";
 import { WorkerPoolLive } from "../shared/provide-worker-pool.ts";
 import { stopRequestsLayer } from "./listen-for-stop-requests.ts";
-import { formatRunLine, RunDirectory } from "./provide-run-directory.ts";
 import { formatSummaryLine } from "./run-root-task-fiber.ts";
 import type { runRootTaskFiber } from "./run-root-task-fiber.ts";
 import { stopsAtFirstFailure } from "./stops-at-first-failure.ts";
@@ -111,7 +110,7 @@ export const exitCodeOfTheRun = <Requirements>(
       yield* printLine(errorLines);
     }
     yield* printRecapLines;
-    const runDirectory = yield* Ref.get(yield* RunDirectory);
+    const runDirectory = yield* shutdown.runDirectory;
     if (runDirectory === null) {
       if (summaryLine !== null) {
         yield* printLine(summaryLine);

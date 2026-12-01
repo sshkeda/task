@@ -68,7 +68,7 @@ export const makeStandaloneDirectory = (files: Readonly<Record<string, string>>)
     const tsconfig = {
       compilerOptions: {
         paths: {
-          [packageJson.name]: [`${repository}/src/index.ts`],
+          [packageJson.name]: [path.join(repository, packageJson.exports["."])],
           effect: [`${repository}/node_modules/effect/dist/index.js`],
           "effect/*": [`${repository}/node_modules/effect/dist/*.js`],
         },
@@ -87,3 +87,14 @@ export const makeProject = (files: Readonly<Record<string, string>>) =>
   Effect.flatMap(REPOSITORY_DIRECTORY, (taskPackageDirectoryPath) =>
     makeProjectUsingTaskFrom({ files, taskPackageDirectoryPath }),
   );
+
+export const makeProjectWithEngine = Effect.fn(function* (files: Readonly<Record<string, string>>) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const repository = yield* REPOSITORY_DIRECTORY;
+  const engine = yield* makeScratchDirectory;
+  yield* fileSystem.copy(`${repository}/src`, `${engine}/src`);
+  yield* fileSystem.copyFile(`${repository}/package.json`, `${engine}/package.json`);
+  yield* fileSystem.symlink(`${repository}/node_modules`, `${engine}/node_modules`);
+  const project = yield* makeProjectUsingTaskFrom({ taskPackageDirectoryPath: engine, files });
+  return { engine, project };
+});

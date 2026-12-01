@@ -47,6 +47,7 @@ import {
   MessageFromWorkerToMainThread,
   TASK_EVENT_FIELDS,
   ConsoleLineWritten,
+  TaskDefinition,
   TaskMadeInBody,
   TaskWorkerRpcs,
   WorkerInitialMessage,
@@ -54,7 +55,7 @@ import {
 } from "../../../shared/rpc.ts";
 import type { StandardInputRead, StartTaskFiber, WorkerData } from "../../../shared/rpc.ts";
 import { awaitTerminalCommandExit, runInTerminal } from "../../../shared/run-in-terminal.ts";
-import type { TaskRequestFailure } from "../../../shared/task-errors.ts";
+import type { AnsweredTaskRequestFailure } from "../../../shared/task-errors.ts";
 import {
   liftTaskOutputBudget,
   makeTaskOutputBudget,
@@ -66,6 +67,7 @@ import {
   awaitTheSupervisorTerminalCommandExit,
   runInTheSupervisorTerminal,
 } from "../../supervise-the-run/index.ts";
+import { awaitPendingAnswer } from "./await-pending-answers.ts";
 import {
   isUsable,
   moveWorkerStage,
@@ -73,8 +75,11 @@ import {
   WorkerStage,
   WorkerStageEvent,
 } from "./define-worker-stage.ts";
-import { WorkerOutputNotRead, WorkerTerminationFailed } from "./main-thread-errors.ts";
-import { DiscoveredTasks } from "./provide-discovered-tasks.ts";
+import {
+  TaskWorkerUnavailable,
+  WorkerOutputNotRead,
+  WorkerTerminationFailed,
+} from "./main-thread-errors.ts";
 import { RunRootTaskConfig } from "./provide-run-root-task-config.ts";
 import { StopState } from "./provide-stop-state.ts";
 import { whileACommandHasTheTerminal } from "./track-terminal-commands.ts";
@@ -158,6 +163,8 @@ export const FromWorker = Schema.TaggedUnion({
     dependencyTaskName: Schema.String,
     dependencyTaskFilePath: Schema.NullOr(Schema.String),
     dependencyTaskMadeInBody: Schema.NullOr(TaskMadeInBody),
+    dependencyTaskDefinition: Schema.NullOr(TaskDefinition),
+    dependencyUsesParentWorker: Schema.Boolean,
   },
   TaskFiberCancelledRequest: { taskName: Schema.String, dependencyRequestId: Schema.Int },
   TaskFiberRequestedStandardInput: { taskName: Schema.String, readId: Schema.Int },
@@ -242,8 +249,7 @@ const makeWorkerPool = Effect.gen(function* () {
   const runRootTaskConfig = yield* RunRootTaskConfig;
   const traceFile = yield* TraceFile;
   const parentSpan = yield* Tracer.ParentSpan;
-  const { tasksByName } = yield* DiscoveredTasks;
-  const workerLimit = Math.min(runRootTaskConfig.workerCount, tasksByName?.size ?? 0);
+  const workerLimit = runRootTaskConfig.workerCount;
   const workersById = new Map<
     number,
     {
@@ -257,6 +263,14 @@ const makeWorkerPool = Effect.gen(function* () {
       readonly taskOutputBudget: Int32Array<SharedArrayBuffer>;
       readonly handledBodyStartCount: SubscriptionRef.SubscriptionRef<number>;
       readonly isIsolated: boolean;
+      readonly reservations: Map<
+        string,
+        {
+          readonly unavailable: Deferred.Deferred<never, TaskWorkerUnavailable>;
+          readonly finished: Deferred.Deferred<void>;
+          isHeld: boolean;
+        }
+      >;
       uncaughtError: Option.Option<PrintableError>;
     }
   >();
@@ -301,7 +315,7 @@ const makeWorkerPool = Effect.gen(function* () {
   const nextAnswerId = yield* Ref.make(0);
   const pendingDependencyResults = new Map<
     number,
-    Deferred.Deferred<{ readonly value?: Schema.Json }, typeof TaskRequestFailure.Type>
+    Deferred.Deferred<{ readonly value?: Schema.Json }, typeof AnsweredTaskRequestFailure.Type>
   >();
   const pendingStandardInputReads = new Map<
     number,
@@ -321,42 +335,15 @@ const makeWorkerPool = Effect.gen(function* () {
     makeMessage: (answerId: number) => typeof FromWorker.Type,
     makeCancelledMessage: ((answerId: number) => typeof FromWorker.Type) | null,
   ) =>
-    Effect.gen(function* () {
-      const answerId = yield* Ref.getAndUpdate(nextAnswerId, (id) => id + 1);
-      const answer = Deferred.makeUnsafe<Success, Failure>();
-      pendingAnswers.set(answerId, answer);
-      receiveMessage(workerId, makeMessage(answerId));
-      return yield* Deferred.await(answer).pipe(
-        Effect.onInterrupt(() =>
-          Effect.sync(() => {
-            if (makeCancelledMessage !== null) {
-              receiveMessage(workerId, makeCancelledMessage(answerId));
-            }
-          }),
-        ),
-        Effect.ensuring(
-          Effect.sync(() => {
-            pendingAnswers.delete(answerId);
-          }),
-        ),
-      );
+    awaitPendingAnswer({
+      nextAnswerId,
+      pendingAnswers,
+      send: (message: typeof FromWorker.Type) => {
+        receiveMessage(workerId, message);
+      },
+      makeMessage,
+      makeCancelledMessage,
     });
-  const recordWorkerTrace = (workerId: number, record: typeof WorkerTraceRecord.Type) => {
-    WorkerTraceRecord.match(record, {
-      SpanExported: (exported) => {
-        traceFile.writeWorkerSpan(exported);
-      },
-      TaskSpanStarted: ({ span }) => {
-        traceFile.recordWorkerTaskSpanStart(workerId, span);
-      },
-      TaskSpanUpdated: ({ span }) => {
-        traceFile.recordWorkerTaskSpanUpdate(span);
-      },
-      TaskSpanEnded: ({ spanId }) => {
-        traceFile.recordWorkerTaskSpanEnd(spanId);
-      },
-    });
-  };
   const makeWorkerRpcServerProtocol = (workerId: number, workerPort: MessagePort) =>
     RpcServer.Protocol.make((writeRequest) =>
       Effect.gen(function* () {
@@ -377,7 +364,7 @@ const makeWorkerPool = Effect.gen(function* () {
           Exit.match(decodeMessageFromWorkerToMainThread(event.data), {
             onSuccess: (message) => {
               if (isWorkerTraceRecord(message)) {
-                recordWorkerTrace(workerId, message);
+                traceFile.recordWorkerTrace(workerId, message);
                 return;
               }
               runInPoolScope(writeRequest(0, message));
@@ -595,6 +582,7 @@ const makeWorkerPool = Effect.gen(function* () {
         taskOutputBudget,
         handledBodyStartCount: yield* SubscriptionRef.make(0),
         isIsolated,
+        reservations: new Map(),
         uncaughtError: Option.none(),
       } satisfies Parameters<typeof workersById.set>[1];
       if (Deferred.isDoneUnsafe(outputBudgetLifted)) {
@@ -663,11 +651,14 @@ const makeWorkerPool = Effect.gen(function* () {
         ),
       );
     }).pipe(Effect.uninterruptible);
-  const requestWorkerExit = (workerThread: Parameters<typeof workersById.set>[1]) =>
+  const requestWorkerExit = (
+    workerThread: Parameters<typeof workersById.set>[1],
+    onlyWhenIdle = false,
+  ) =>
     Effect.gen(function* () {
       const [, action] = yield* moveWorker(
         workerThread,
-        WorkerStageEvent.cases.RequestExit.make({}),
+        WorkerStageEvent.cases.RequestExit.make({ onlyWhenIdle }),
       );
       if (action !== "sendExit") {
         return;
@@ -677,9 +668,11 @@ const makeWorkerPool = Effect.gen(function* () {
         workerThread.client.ExitWorker().pipe(Effect.catchTag("RpcClientError", () => Effect.void)),
       );
     }).pipe(Effect.uninterruptible);
-  const requestExitOfAllWorkers = Effect.forEach(workersById.values(), requestWorkerExit, {
-    discard: true,
-  });
+  const requestExitOfAllWorkers = Effect.forEach(
+    workersById.values(),
+    (workerThread) => requestWorkerExit(workerThread),
+    { discard: true },
+  );
   const terminateAllWorkers = Effect.forEach(
     workersById,
     ([workerId, workerThread]) => terminateWorker(workerId, workerThread, FORCED_STOP_REASON, null),
@@ -749,6 +742,7 @@ const makeWorkerPool = Effect.gen(function* () {
       return true;
     });
   const selectWorkerIdForTask = (
+    taskName: string,
     readWorkerLoad: (workerId: number) => {
       readonly occupyingTaskCount: number;
       readonly servingTaskCount: number;
@@ -757,7 +751,7 @@ const makeWorkerPool = Effect.gen(function* () {
     requiredWorkerId: number | null,
     isIsolated: boolean,
     awaitNextWorkerLoadChange: () => Effect.Effect<void>,
-  ): Effect.Effect<number> =>
+  ): Effect.Effect<number, TaskWorkerUnavailable> =>
     Effect.gen(function* () {
       const workerLoadChanged = awaitNextWorkerLoadChange();
       const selectedWorkerId = yield* Effect.gen(function* () {
@@ -768,6 +762,11 @@ const makeWorkerPool = Effect.gen(function* () {
           isUsable(Ref.getUnsafe(workerThread.stage)),
         );
         const usableWorkerIds = usableWorkers.map(([workerId]) => workerId);
+        const requiredWorkerMissing =
+          requiredWorkerId !== null && !usableWorkerIds.includes(requiredWorkerId);
+        if (requiredWorkerMissing) {
+          return yield* new TaskWorkerUnavailable({ taskName, workerId: requiredWorkerId });
+        }
         const sharedWorkerLoads = usableWorkers
           .filter(([, workerThread]) => !workerThread.isIsolated)
           .map(([workerId]) => [workerId, readWorkerLoad(workerId)] as const);
@@ -797,19 +796,24 @@ const makeWorkerPool = Effect.gen(function* () {
                 )[0]?.[0],
             );
         const workerId =
-          requiredWorkerId === null
-            ? yield* startsIsolatedWorker ? startNextWorker(true) : selectSharedWorkerId
-            : usableWorkerIds.find((usableWorkerId) => usableWorkerId === requiredWorkerId);
+          requiredWorkerId ??
+          (yield* startsIsolatedWorker ? startNextWorker(true) : selectSharedWorkerId);
         if (workerId === undefined) {
-          yield* shutdown.awaitFailure;
-          return yield* Effect.interrupt;
+          return null;
         }
         yield* recordAssignment(workerId);
-        yield* findStartedWorker(workerId, "a worker a task is assigned to was started").pipe(
-          Effect.flatMap((workerThread) =>
-            moveWorker(workerThread, WorkerStageEvent.cases.AssignTask.make({})),
-          ),
+        const workerThread = yield* findStartedWorker(
+          workerId,
+          "a worker a task is assigned to was started",
         );
+        const reservation = workerThread.reservations.get(taskName);
+        if (reservation !== undefined) {
+          reservation.isHeld = false;
+          workerThread.reservations.delete(taskName);
+        }
+        if (reservation === undefined) {
+          yield* moveWorker(workerThread, WorkerStageEvent.cases.AssignTask.make({}));
+        }
         return workerId;
       }).pipe(workerSelectionSemaphore.withPermits(1));
       if (selectedWorkerId !== null) {
@@ -817,6 +821,7 @@ const makeWorkerPool = Effect.gen(function* () {
       }
       yield* Effect.raceFirst(workerLoadChanged, Effect.asVoid(shutdown.awaitFailure));
       return yield* selectWorkerIdForTask(
+        taskName,
         readWorkerLoad,
         recordAssignment,
         requiredWorkerId,
@@ -824,31 +829,85 @@ const makeWorkerPool = Effect.gen(function* () {
         awaitNextWorkerLoadChange,
       );
     });
+  const recordTaskEnded = (workerId: number) =>
+    Effect.gen(function* () {
+      const workerThread = yield* findStartedWorker(
+        workerId,
+        "a worker whose task ended was started",
+      );
+      const [stage] = yield* moveWorker(workerThread, WorkerStageEvent.cases.EndTask.make({}));
+      const isDiscardable = workerThread.isIsolated && WorkerStage.guards.Idle(stage);
+      if (isDiscardable) {
+        yield* requestWorkerExit(workerThread, true);
+      }
+    });
+  const releaseWorkerReservation = Effect.fn(function* (
+    workerId: number,
+    taskName: string,
+    reservation: { isHeld: boolean },
+  ) {
+    const workerThread = workersById.get(workerId);
+    const isHeldOnWorker = workerThread !== undefined && reservation.isHeld;
+    if (!isHeldOnWorker) {
+      return;
+    }
+    reservation.isHeld = false;
+    if (workerThread.reservations.get(taskName) === reservation) {
+      workerThread.reservations.delete(taskName);
+    }
+    yield* recordTaskEnded(workerId);
+  });
+  const reserveWorkerForTask = Effect.fn(function* (workerId: number, taskName: string) {
+    const unavailable = Deferred.makeUnsafe<never, TaskWorkerUnavailable>();
+    const finished = Deferred.makeUnsafe<void>();
+    const workerThread = workersById.get(workerId);
+    const isWorkerAvailable =
+      workerThread !== undefined && isUsable(Ref.getUnsafe(workerThread.stage));
+    const reservation = { unavailable, finished, isHeld: isWorkerAvailable };
+    if (isWorkerAvailable) {
+      workerThread.reservations.set(taskName, reservation);
+      yield* moveWorker(workerThread, WorkerStageEvent.cases.AssignTask.make({}));
+    } else {
+      Deferred.doneUnsafe(
+        unavailable,
+        Exit.fail(new TaskWorkerUnavailable({ taskName, workerId })),
+      );
+    }
+    return {
+      awaitUnavailable: Deferred.await(unavailable),
+      finish: releaseWorkerReservation(workerId, taskName, reservation).pipe(
+        Effect.andThen(Deferred.done(finished, Exit.void)),
+      ),
+    };
+  });
+  const failPendingWorkerReservations = Effect.fn(function* (workerId: number) {
+    const reservations = [...(workersById.get(workerId)?.reservations ?? [])];
+    for (const [taskName, { unavailable }] of reservations) {
+      Deferred.doneUnsafe(
+        unavailable,
+        Exit.fail(new TaskWorkerUnavailable({ taskName, workerId })),
+      );
+    }
+    yield* Effect.forEach(reservations, ([, { finished }]) => Deferred.await(finished), {
+      discard: true,
+    });
+  });
   yield* Effect.addFinalizer(() => Effect.andThen(requestExitOfAllWorkers, awaitWorkerShutdown));
   return {
     events: Stream.fromQueue(workerEvents).pipe(
       Stream.provideService(Tracer.ParentSpan, parentSpan),
     ),
     selectWorkerIdForTask,
-    recordTaskEnded: (workerId: number) =>
-      Effect.gen(function* () {
-        const workerThread = yield* findStartedWorker(
-          workerId,
-          "a worker whose task ended was started",
-        );
-        const [stage] = yield* moveWorker(workerThread, WorkerStageEvent.cases.EndTask.make({}));
-        const isDiscardable = workerThread.isIsolated && WorkerStage.guards.Idle(stage);
-        if (isDiscardable) {
-          yield* requestWorkerExit(workerThread);
-        }
-      }),
+    recordTaskEnded,
+    reserveWorkerForTask,
+    failPendingWorkerReservations,
     startTaskFiber: (workerId: number, start: typeof StartTaskFiber.Type) =>
       callWorker(workerId, "StartTaskFiber", (client) => client.StartTaskFiber(start)),
     stopTaskFiber: (workerId: number, taskName: string) =>
       callWorker(workerId, "StopTaskFiber", (client) => client.StopTaskFiber({ taskName })),
     answerDependencyRequest: (
       dependencyRequestId: number,
-      exit: Exit.Exit<Schema.Json | undefined, typeof TaskRequestFailure.Type>,
+      exit: Exit.Exit<Schema.Json | undefined, typeof AnsweredTaskRequestFailure.Type>,
     ) =>
       answerPendingRequest(
         pendingDependencyResults,
